@@ -1,6 +1,6 @@
 # Cedar
 
-[最新版本](https://github.com/yuan-guan/cedar/releases/latest) · [开发计划](PLAN.md) · [更新日志](CHANGELOG.md) · [开发与发布规范](AGENTS.md)
+[最新版本](https://github.com/yuan-guan/cedar/releases/latest) · [版本规划](AGENTS.md#版本规划) · [更新日志](CHANGELOG.md) · [开发与发布规范](AGENTS.md)
 
 **让 AI 在本地项目里找出依据，由你决定哪些修改写入文件。**
 
