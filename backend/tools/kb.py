@@ -1,19 +1,6 @@
-"""本地知识库：切片 + DashScope embedding + 混合检索（向量 + 关键词 BM25）+ RRF 重排序。
-
-设计目标：
-- 索引对象 = 当前工作区（用户在前端选择的目录）。
-- 只索引文本 / Markdown 类文件，不做 Word / PDF 等二进制解析（直接用 utf-8 读文本）。
-- 向量存项目本地 .kb/index.pkl（不进工作区），numpy 做余弦相似度。
-- embedding 复用 config 里的 LLM_API_KEY / LLM_BASE_URL（DashScope text-embedding-v4）。
-
-混合检索（相对纯向量升级点）：
-- 纯向量对「字面关键词不匹配但语义相近」或反之容易漏召回，因此额外用 BM25 做关键词召回。
-- 两套召回结果用 Reciprocal Rank Fusion（RRF, k=60）融合重排序，得到最终 top-k。
-- BM25 为手写 Okapi 实现，不引入额外依赖；中文按单字切分、英文/数字按词切分。
-"""
-
+"""按工作区存储文本切片和向量，通过 RRF 融合向量与 BM25 排名。"""
+import json
 import math
-import pickle
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -30,10 +17,10 @@ from backend.config import (
     KB_MAX_FILE_CHARS,
     KB_SKIP_DIRS,
     KB_TEXT_EXT,
-    get_active_workspace,
+    get_active_workspace, workspace_available,
 )
+from backend.storage import atomic_writer
 from backend.kb_state import (
-    RUNNING,
     index_dir,
     index_file,
     is_building,
@@ -112,14 +99,6 @@ def _rrf(score_lists: List[List[float]], k: int = 60) -> np.ndarray:
     return fused
 
 
-def _index_file() -> Path:
-    """索引文件按『当前工作区路径』分目录存放，避免切换工作区后读到过期索引。
-
-    返回 PROJECT_ROOT/.kb/<workspace-hash>/index.pkl
-    """
-    return index_file(get_active_workspace())
-
-
 def _embed_once(batch: List[str]) -> List[List[float]]:
     """单次调用 embedding 接口（一批 ≤ _EMBED_BATCH 条），返回向量列表。"""
     from openai import OpenAI
@@ -141,6 +120,8 @@ def _embed_texts(texts: List[str]) -> List[List[float]]:
 
 def _chunk_text(text: str, size: int = KB_CHUNK_SIZE, overlap: int = KB_CHUNK_OVERLAP) -> List[str]:
     """把长文本切成带重叠的片段，空文本返回空列表。"""
+    if not 0 <= overlap < size:
+        raise ValueError("KB_CHUNK_OVERLAP 必须非负且小于 KB_CHUNK_SIZE")
     text = text or ""
     if len(text) <= size:
         return [text] if text.strip() else []
@@ -157,7 +138,7 @@ def _chunk_text(text: str, size: int = KB_CHUNK_SIZE, overlap: int = KB_CHUNK_OV
 def _iter_text_files(workspace: Path):
     """生成工作区内需要索引的文本文件（跳过忽略目录/非文本/超大文件）。"""
     for p in workspace.rglob("*"):
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file() or not p.resolve().is_relative_to(workspace):
             continue
         rel_parts = p.relative_to(workspace).parts
         if any(part in KB_SKIP_DIRS for part in rel_parts):
@@ -172,7 +153,7 @@ def _iter_text_files(workspace: Path):
         yield p
 
 
-def build_index(progress_cb: Optional[callable] = None) -> int:
+def build_index(progress_cb: Optional[callable] = None, *, workspace=None) -> int:
     """遍历工作区、切片、embedding、BM25 分词，写入索引文件。返回片段数量。
 
     progress_cb(部分状态字典) 在关键节点被调用，供后台重建任务上报进度
@@ -183,7 +164,9 @@ def build_index(progress_cb: Optional[callable] = None) -> int:
       2) indexing：逐个读取并切片、BM25 分词（按文件数推进）
       3) embedding：逐批调用 embedding 接口（按片段数推进）
     """
-    workspace = get_active_workspace()
+    workspace = Path(workspace) if workspace is not None else get_active_workspace()
+    if not workspace_available(workspace):
+        raise ValueError("工作目录不可用，请重新选择")
     index_dir(workspace).mkdir(parents=True, exist_ok=True)
 
     if progress_cb:
@@ -216,7 +199,7 @@ def build_index(progress_cb: Optional[callable] = None) -> int:
 
     if not texts:
         # 空索引也要落盘，避免每次 search 都重建
-        _save({"records": [], "matrix": np.zeros((0, 0), dtype=np.float32), "tokens": []})
+        _save(workspace, {"records": [], "matrix": np.zeros((0, 0), dtype=np.float32), "tokens": []})
         return 0
 
     if progress_cb:
@@ -227,46 +210,42 @@ def build_index(progress_cb: Optional[callable] = None) -> int:
     done = 0
     for i in range(0, len(texts), _EMBED_BATCH):
         batch = texts[i : i + _EMBED_BATCH]
-        vecs.extend(_embed_once(batch))
+        vectors = _embed_once(batch)
+        if len(vectors) != len(batch):
+            raise ValueError("向量服务返回数量与文本片段数量不一致")
+        vecs.extend(vectors)
         done += len(batch)
         if progress_cb:
             progress_cb({"chunks_done": done})
 
     matrix = np.asarray(vecs, dtype=np.float32)
-    _save({"records": records, "matrix": matrix, "tokens": tokens})
+    _save(workspace, {"records": records, "matrix": matrix, "tokens": tokens})
     return len(records)
 
 
 def rebuild_knowledge() -> int:
-    """清空并重建知识库索引（用户大量增改文件后调用）。"""
-    f = _index_file()
-    if f.exists():
-        f.unlink()
     return build_index()
 
 
-def _save(data: Dict) -> None:
-    f = _index_file()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    # 原子写入：先落临时文件再 replace，避免后台重建过程中被读到半截索引
-    tmp = f.with_suffix(".pkl.tmp")
-    with tmp.open("wb") as fh:
-        pickle.dump(data, fh, protocol=pickle.HIGHEST_PROTOCOL)
-    tmp.replace(f)
+def _save(workspace: Path, data: Dict) -> None:
+    # 整份索引构建成功后一次替换，失败时旧索引仍可用。
+    metadata = json.dumps({
+        "model": EMBEDDING_MODEL, "workspace": str(workspace),
+        "records": data["records"], "tokens": data["tokens"],
+    }, ensure_ascii=False)
+    with atomic_writer(index_file(workspace)) as stream:
+        np.savez(stream, metadata=np.frombuffer(metadata.encode(), dtype=np.uint8), matrix=data["matrix"])
 
 
-def _load() -> Dict:
-    f = _index_file()
+def _load(workspace: Path) -> Dict:
+    f = index_file(workspace)
     if not f.exists():
-        return {
-            "records": [],
-            "matrix": np.zeros((0, 0), dtype=np.float32),
-            "tokens": [],
-        }
-    with f.open("rb") as fh:
-        data = pickle.load(fh)
-    # 兼容旧索引（无 tokens）：补空，BM25 退化为不参与召回
-    data.setdefault("tokens", [])
+        return {"records": []}
+    with np.load(f, allow_pickle=False) as archive:
+        data = json.loads(archive["metadata"].tobytes())
+        if data["model"] != EMBEDDING_MODEL or data["workspace"] != str(workspace):
+            return {"records": []}
+        data["matrix"] = archive["matrix"]
     return data
 
 
@@ -301,7 +280,7 @@ def search_knowledge(query: str, top_k: int = 5) -> str:
         return "查询为空，请提供检索关键词或问题。"
 
     workspace = get_active_workspace()
-    data = _load()
+    data = _load(workspace)
     if not data["records"]:
         if is_building(workspace):
             return _building_message(read_job(workspace))
@@ -319,7 +298,9 @@ def search_knowledge(query: str, top_k: int = 5) -> str:
     try:
         q = np.asarray(_embed_texts([query])[0], dtype=np.float32)
     except Exception as e:
-        return f"查询向量化失败: {e}"
+        return f"Error: 查询向量化失败: {e}"
+    if q.ndim != 1 or matrix.ndim != 2 or q.size != matrix.shape[1]:
+        return "Error: 查询向量与索引维度不同，请重建知识库索引"
     qn = np.linalg.norm(q) + 1e-9
     mn = np.linalg.norm(matrix, axis=1)
     mn = np.where(mn == 0, 1.0, mn)

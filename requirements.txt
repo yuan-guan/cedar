@@ -1,9 +1,10 @@
 fastapi
+httpx
 uvicorn
 pydantic
 openai
 python-dotenv
-mcp
+mcp>=2.3,<3
 numpy
 langgraph
 langgraph-checkpoint-sqlite

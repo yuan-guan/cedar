@@ -1,7 +1,7 @@
 /* ==========================================================================
    Cedar · 本地文件 Agent —— Console UI 2.0
    接口契约保持兼容：/api/chat /api/workspace* /api/files /api/read /api/delete /api/kb/*
-   所有写入仍须经过人工审批；审批续跑复用 /api/chat（decisions / approve / deny）
+   默认写入须经过人工审批；审批续跑复用 /api/chat（decisions / approve / deny）
    ========================================================================== */
 'use strict';
 
@@ -77,9 +77,17 @@ async function req(path, body, method) {
   if (authToken && path.startsWith('/api/') && path !== '/api/auth/login' && path !== '/api/auth/register') {
     opt.headers['Authorization'] = 'Bearer ' + authToken;
   }
+  const requestWs = S.ws;
+  const requestUser = S.user;
+  if (S.ws && !isAuthCall && !path.startsWith('/api/workspace') && !path.startsWith('/api/sessions/')) {
+    opt.headers['X-Cedar-Workspace'] = encodeURIComponent(S.ws);
+  }
   const r = await fetch(path, opt);
   let data = null;
   try { data = await r.json(); } catch (e) { /* 非 JSON 响应 */ }
+  if (!isAuthCall && (requestUser !== S.user || (opt.headers['X-Cedar-Workspace'] && requestWs !== S.ws))) {
+    throw new Error('账号或工作目录已切换，已丢弃旧响应');
+  }
   if (!r.ok) {
     if (r.status === 401 && !isAuthCall) handleAuthExpired();
     const msg = (data && (data.detail || data.message)) || `HTTP ${r.status}`;
@@ -247,14 +255,18 @@ const S = {
   stepPrev: new Map(),
   stepChangedAt: new Map(),
   gateTimer: null,
-  nav: loadNav(),
+  nav: { paths: [], expanded: {}, recentOpen: true },
   busySid: null,
-  perm: (() => { try { return localStorage.getItem('cedar.perm') === 'auto' ? 'auto' : 'ask'; } catch (e) { return 'ask'; } })(),
+  perm: 'ask',
 };
+
+function userKey(key) {
+  return key + '.u' + S.user.id;
+}
 
 function loadNav() {
   try {
-    const d = JSON.parse(localStorage.getItem(NAV_KEY) || 'null');
+    const d = JSON.parse(localStorage.getItem(userKey(NAV_KEY)) || 'null');
     if (d && Array.isArray(d.paths)) {
       return {
         paths: d.paths.filter((p) => typeof p === 'string' && p),
@@ -266,7 +278,7 @@ function loadNav() {
   return { paths: [], expanded: {}, recentOpen: true };
 }
 function saveNav() {
-  try { localStorage.setItem(NAV_KEY, JSON.stringify(S.nav)); } catch (e) { /* 忽略配额异常 */ }
+  try { localStorage.setItem(userKey(NAV_KEY), JSON.stringify(S.nav)); } catch (e) { /* 忽略配额异常 */ }
 }
 function registerProject(path) {
   if (!path) return;
@@ -311,8 +323,8 @@ function loadStore() {
   S.store = { sessions: [], cur: null };
   try {
     const key = storeKey();
-    // 首次登录的用户迁移原本地会话记录，原键保留不丢数据
-    const rawText = localStorage.getItem(key) || (S.user && !localStorage.getItem(key) ? localStorage.getItem(LS_KEY) : null);
+    // 历史无账号键仅供首个本地账号迁移。
+    const rawText = localStorage.getItem(key) || (S.user?.id === 1 ? localStorage.getItem(LS_KEY) : null);
     const raw = JSON.parse(rawText || 'null');
     if (raw && Array.isArray(raw.sessions)) S.store = raw;
   } catch (e) { /* 忽略损坏数据 */ }
@@ -607,10 +619,10 @@ function approvalMetaText(it, withSize = true) {
   if (it.mode === 'move') return meta.label + (it.overwrite ? ' · 覆盖同名文件' : '');
   if (it.mode === 'replace') {
     const lines = String(it.old_text || '').split('\n').length;
-    return `${meta.label} · 原 ${lines} 行`;
+    return `${meta.label} · 原 ${lines} 行${it.replace_all ? ' · 替换全部匹配项' : ''}`;
   }
   if (it.mode === 'mkdir') return meta.label;
-  if (it.mode === 'custom') return meta.label + ' · 参数见下方';
+  if (it.mode === 'custom') return it.tool + ' · 以本机用户权限运行，核对代码和参数后再批准';
   if (it.mode === 'tool') {
     const n = String(it.content || '').split('\n').filter(Boolean).length;
     return `${meta.label} · ${n} 行代码`;
@@ -622,9 +634,9 @@ function approvalPreviewHtml(it, maxLen = 900) {
   if (it.mode === 'mkdir') {
     return `<pre class="mv-pre">+ 新建目录：${esc(it.path || '')}/</pre>`;
   }
-  if (it.mode === 'tool') {
-    const c = String(it.content || '');
-    return `<pre>${esc(c.slice(0, maxLen))}${c.length > maxLen ? '\n…' : ''}</pre>`;
+  if (it.mode === 'tool' || it.mode === 'custom') {
+    const source = it.code ? `<pre>${esc(it.code)}</pre>` : '';
+    return source + `<pre>${esc(it.content || '')}</pre>`;
   }
   if (it.mode === 'move') {
     return `<pre class="mv-pre">${esc(it.path || '')}\n→  ${esc(it.dst || '')}</pre>`;
@@ -1107,6 +1119,7 @@ function noteErr(e) {
 async function streamChat(body, onEvent, signal) {
   const headers = { 'Content-Type': 'application/json' };
   if (authToken) headers['Authorization'] = 'Bearer ' + authToken;
+  if (S.ws) headers['X-Cedar-Workspace'] = encodeURIComponent(S.ws);
   const r = await fetch('/api/chat/stream', {
     method: 'POST', headers, body: JSON.stringify(body), signal,
   });
@@ -1162,7 +1175,7 @@ async function runStreamTurn(body, session) {
   let errEv = null;
 
   try {
-    await streamChat({ ...body, perm: S.perm }, (ev) => {
+    await streamChat(body.message ? { ...body, perm: S.perm } : body, (ev) => {
       switch (ev.type) {
         case 'status':
           m.status = ev.label || m.status;
@@ -1261,7 +1274,7 @@ async function runStreamTurn(body, session) {
         if (dup) { dup.state = 'wait'; pushStepToTimeline(m, dup); }
         else { m.steps.push(ws); pushStepToTimeline(m, ws); }
       });
-      m.approval = { items, done: false, picked: {}, sid: body.session_id, ws: (doneEv.action && doneEv.action.workspace) || session.projectPath || S.ws };
+      m.approval = { items, approvalId: doneEv.action.approval_id, done: false, picked: {}, sid: body.session_id, ws: (doneEv.action && doneEv.action.workspace) || session.projectPath || S.ws };
       S.pending = m.approval;
       m._keepLastThinkOpen = true;
     } else {
@@ -1285,6 +1298,7 @@ async function runStreamTurn(body, session) {
         if (last) last.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }, 120);
     }
+    return m;
   } catch (e) {
     m.streaming = false;
     if (m.thinking || (m.timeline && m.timeline.length)) m.thinkMs = Date.now() - m.thinkStart;
@@ -1315,7 +1329,13 @@ async function send(text) {
   const msg = (text != null ? text : inputEl.value).trim();
   if (!msg || S.busy) return;
 
+  if (!S.ws) { toast('请先选择工作目录', 'err'); return; }
+  if (cur().projectPath && cur().projectPath !== S.ws && cur().msgs.length) newChat();
   const session = cur();
+  if (session.msgs.some((m) => m.approval && !m.approval.done)) {
+    toast('请先处理待审批操作，或新建会话');
+    return;
+  }
   pushMsg({ id: uid(), role: 'u', text: msg });
   session.projectPath = S.ws;
   if (text == null) {
@@ -1351,7 +1371,7 @@ async function decide(m, picked, kind) {
     renderChanges();
     return;
   }
-  const body = { session_id: ap.sid || ownerSession.id, workspace: apWs };
+  const body = { session_id: ap.sid || ownerSession.id, workspace: apWs, approval_id: ap.approvalId };
   const results = {};
 
   if (kind === 'deny') {
@@ -1369,23 +1389,14 @@ async function decide(m, picked, kind) {
     });
   }
 
-  const prevSteps = (m.steps || []).map((st) => ({ ...st }));
   const prevStates = (m.steps || []).map((st) => st.state);
   const session = S.store.sessions.find((s) => s.id === body.session_id) || cur();
   ap.done = true;
-  // 原地更新 state，保持 m.timeline 中的对象引用同步
-  let legacyIdx = 0;
-  (m.steps || []).forEach((st) => {
-    if (st.tcId) {
-      if (st.tcId in results) st.state = results[st.tcId] ? 'ok' : 'deny';
-      return;
-    }
-    const it = ap.items[legacyIdx];
-    const isWrite = st.state === 'wait' || st.tool === 'write_file' || st.tool === 'append_file';
-    if (it && isWrite) {
-      legacyIdx += 1;
-      st.state = results[it.tool_call_id] ? 'ok' : 'deny';
-    }
+  // 审批通过只表示允许执行，成功与否取决于工具结果。
+  const pending = (m.steps || []).filter((st) => st.state === 'wait');
+  pending.forEach((st, i) => {
+    st.tcId ||= ap.items[i]?.tool_call_id;
+    st.state = results[st.tcId] ? 'run' : 'deny';
   });
   m.traceClosed = true;
   S.pending = null;
@@ -1396,7 +1407,14 @@ async function decide(m, picked, kind) {
   closeModal();
 
   try {
-    await runStreamTurn(body, session);
+    const turn = await runStreamTurn(body, session);
+    pending.forEach((st) => {
+      if (st.state === 'run') {
+        const actual = turn?.steps.find((step) => step.tcId === st.tcId);
+        st.state = actual?.state || 'err';
+      }
+    });
+    saveStore();
   } catch (e) {
     ap.done = false;
     (m.steps || []).forEach((st, i) => { if (prevStates[i] !== undefined) st.state = prevStates[i]; });
@@ -1457,7 +1475,7 @@ function closeProjPillMenu() {
   if (p) p.setAttribute('aria-expanded', 'false');
 }
 
-/* 沙箱权限：始终询问（ask）/ 帮我批准（auto），在输入框底部选择并持久化 */
+/* 变更权限：始终询问（ask）/ 帮我批准（auto），在输入框底部选择并持久化 */
 function closePermMenu() {
   const m = $('#perm-menu');
   if (m) m.hidden = true;
@@ -1467,20 +1485,21 @@ function closePermMenu() {
 
 function syncPermUI() {
   const auto = S.perm === 'auto';
+  $('#bar-perm').textContent = auto ? '内置文件操作自动批准' : '变更前询问';
   const label = $('#perm-pill-label');
   if (label) label.textContent = auto ? '帮我批准' : '始终询问';
   const btn = $('#perm-pill');
   if (btn) btn.classList.toggle('auto', auto);
   const hintSpan = document.querySelector('.composer .hint span');
-  if (hintSpan) hintSpan.textContent = auto ? '仅限工作区读写 · 变更自动执行，删除前备份' : '仅限工作区读写 · 写入前逐条确认';
+  if (hintSpan) hintSpan.textContent = auto ? '内置文件操作自动执行 · 删除前备份' : '默认逐项确认文件变更';
 }
 
 function selectPerm(mode) {
   S.perm = mode === 'auto' ? 'auto' : 'ask';
-  try { localStorage.setItem('cedar.perm', S.perm); } catch (e) {}
+  try { localStorage.setItem(userKey('cedar.perm'), S.perm); } catch (e) {}
   syncPermUI();
   closePermMenu();
-  toast(S.perm === 'auto' ? '沙箱权限已切换为「帮我批准」：工作区内变更将自动执行' : '沙箱权限已切换为「始终询问」：每次变更前都会先征求你确认');
+  toast(S.perm === 'auto' ? '变更权限已切换为「帮我批准」：后续任务的内置文件操作将自动执行' : '变更权限已切换为「始终询问」：每次变更前都会先征求你确认');
   inputEl.focus();
 }
 
@@ -1491,7 +1510,7 @@ function togglePermMenu() {
   menu.innerHTML = '';
   const opts = [
     { key: 'ask', icon: 'shield', title: '始终询问', desc: '每次修改、替换、移动、删除文件都需要你逐项确认' },
-    { key: 'auto', icon: 'sparkle', title: '帮我批准', desc: '工作区沙箱内自动批准并执行变更；删除前仍自动备份' },
+    { key: 'auto', icon: 'sparkle', title: '帮我批准', desc: '自动批准内置文件操作，删除前备份。自定义工具仍需人工确认' },
   ];
   opts.forEach((o) => {
     const b = el('button', 'perm-item' + (S.perm === o.key ? ' on' : ''));
@@ -1712,11 +1731,11 @@ function renderWs() {
   if (bws) bws.textContent = S.ws ? baseName(S.ws) : '未设置工作区';
 
   const lock = $('#ws-lock');
-  lock.title = S.ws ? '沙箱目录边界锁定中' : '工作区未锁定';
+  lock.title = S.ws ? '内置文件操作限定在所选工作目录' : '尚未选择工作区';
   lock.classList.toggle('off', !S.ws);
   lock.innerHTML = S.ws
-    ? `${icon('lock')}边界锁定`
-    : `${icon('warn')}未锁定`;
+    ? `${icon('lock')}目录已选`
+    : `${icon('warn')}未选择`;
   $('#bar-ws').textContent = S.ws || '工作区未就绪';
   $('#bar-ws').parentElement.classList.toggle('ok', !!S.ws);
   $('#bar-ws').parentElement.classList.toggle('bad', !S.ws);
@@ -1743,6 +1762,7 @@ async function loadWs() {
 }
 
 async function pickWs(opts = {}) {
+  if (S.busy) { toast('当前任务结束后再切换工作目录'); return null; }
   const st = $('#ws-status');
   st.hidden = false;
   st.classList.remove('bad');
@@ -1757,8 +1777,11 @@ async function pickWs(opts = {}) {
       $('#ws-input').focus();
       return null;
     }
+    stopWorkspaceTimers();
     S.ws = d.workspace || S.ws;
     S.sel = null;
+    S.tree = null;
+    renderTree();
     clearPreview();
     st.textContent = '已切换到新工作目录';
     renderWs();
@@ -1787,8 +1810,11 @@ async function applyWsPath(p, opts = {}) {
   st.textContent = '正在应用工作目录…';
   try {
     const d = await req('/api/workspace/set', { path: p });
+    stopWorkspaceTimers();
     S.ws = d.workspace || p;
     S.sel = null;
+    S.tree = null;
+    renderTree();
     clearPreview();
     S.nav.expanded[S.ws] = true;
     registerProject(S.ws);
@@ -1828,13 +1854,17 @@ $('#ws-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') setWs
 /* ── 文件树 ─────────────────────────────────────────────────────────── */
 
 async function refreshFiles() {
+  const ws = S.ws;
+  const user = S.user;
   const btn = $('#refresh-files');
   btn.classList.add('spin');
   try {
     const d = await req('/api/files');
+    if (S.ws !== ws || S.user !== user) return;
     S.tree = d.tree || null;
     S.files = countFiles(S.tree);
   } catch (e) {
+    if (S.ws !== ws || S.user !== user) return;
     S.tree = null;
     S.files = 0;
   } finally {
@@ -1896,6 +1926,7 @@ function renderTree() {
 }
 
 function treeRow(n, lv) {
+  const owner = S.user, workspace = S.ws;
   const isDir = n.type === 'directory';
   const open = S.open.has(n.path);
   const ext = (n.name.split('.').pop() || '').toLowerCase();
@@ -1930,13 +1961,13 @@ function treeRow(n, lv) {
   if (del) {
     del.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const yes = await askConfirm({ title: '删除文件', text: `确定删除「${n.path}」吗？文件将从磁盘移除，此操作不可撤销。` });
-      if (!yes) return;
+      const yes = await askConfirm({ title: '删除文件', text: `确定删除「${n.path}」吗？将先备份到 Cedar 回收目录，再移除原文件。` });
+      if (!yes || S.ws !== workspace || S.user !== owner) return;
       try {
-        await req('/api/delete', { path: n.path });
+        const result = await req('/api/delete', { path: n.path });
         if (S.sel === n.path) { S.sel = null; clearPreview(); }
         await refreshFiles();
-        toast(`已删除 ${n.name}`);
+        toast(`已删除 ${n.name}，备份位置 ${result.backup_path}`, 'ok', 5500);
       } catch (err) {
         toast('删除失败：' + err.message, 'err', 4200);
       }
@@ -1951,6 +1982,7 @@ $('#refresh-files').addEventListener('click', refreshFiles);
 /* ── 文件预览 ───────────────────────────────────────────────────────── */
 
 function clearPreview() {
+  previewToken++;
   S.selContent = '';
   $('#pv-name').textContent = '未选择文件';
   $('#pv-mode').hidden = true;
@@ -2598,6 +2630,7 @@ function renderKb(st) {
 
 function startKbPoll() {
   if (S.kbTimer) return;
+  const workspace = S.ws;
   S.kbTimer = setInterval(async () => {
     try {
       const st = await req('/api/kb/progress');
@@ -2607,6 +2640,7 @@ function startKbPoll() {
         S.kbTimer = null;
       }
     } catch (e) {
+      if (workspace !== S.ws) return;
       clearInterval(S.kbTimer);
       S.kbTimer = null;
     }
@@ -2614,12 +2648,13 @@ function startKbPoll() {
 }
 
 async function pollKb(initial) {
+  const workspace = S.ws;
   try {
     const st = await req('/api/kb/progress');
     renderKb(st);
     if (st.status === 'running') startKbPoll();
   } catch (e) {
-    if (initial) renderKb(null);
+    if (initial && workspace === S.ws) renderKb(null);
   }
 }
 
@@ -2773,7 +2808,7 @@ function startWorkspaceBoot(opts = {}) {
   S.booted = true;
 
   const bootUserId = S.user ? S.user.id : null;
-  S.booting = Promise.all([loadWs(), refreshFiles(), pollKb(true)])
+  S.booting = loadWs().then(() => Promise.all([refreshFiles(), pollKb(true)]))
     .then(() => {
       if (!S.user || S.user.id !== bootUserId) return;
       renderBarFiles(); syncPendingFromStore();
@@ -2785,7 +2820,13 @@ function startWorkspaceBoot(opts = {}) {
 
 async function enterApp(user, opts = {}) {
   S.user = user;
+  S.ws = null;
+  S.tree = null;
   S.sel = null;
+  S.nav = loadNav();
+  renderTree();
+  S.perm = 'ask';
+  try { if (localStorage.getItem(userKey('cedar.perm')) === 'auto') S.perm = 'auto'; } catch (e) {}
   S.msgIds = new Set();
   S.stepPrev = new Map();
   try {
@@ -2813,11 +2854,14 @@ async function enterApp(user, opts = {}) {
 
 async function doLogout() {
   closeBottomPops();
+  if (S.busy) { toast('请先停止当前任务再退出'); return; }
   const btn = $('#logout-btn');
   btn.disabled = true;
   try { if (authToken) await req('/api/auth/logout', {}); } catch (e) { /* 令牌可能已失效 */ }
   clearAuthToken();
   S.user = null;
+  S.ws = null;
+  clearTimeout(_cedarDiskSyncTimer);
   S.booted = false;
   S.booting = null;
   btn.disabled = false;

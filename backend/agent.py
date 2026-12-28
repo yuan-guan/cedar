@@ -15,7 +15,12 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from backend.config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, get_active_workspace
+from backend.config import (
+    LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, CUSTOM_TOOLS_ENABLED,
+    get_active_workspace, account_id, workspace_scope, workspace_available,
+)
+from backend.kb_job import start_rebuild
+from backend.tools.custom_factory import BUILTIN_TOOL_NAMES, custom_tool_names, load_manifest, manifest_version
 from backend.tools.read import read_file as _local_read_file
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -125,7 +130,7 @@ class MCPToolClient:
         server_params = StdioServerParameters(
             command=sys.executable,
             args=["-m", "backend.mcpsvc.server"],
-            env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)},
+            env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT), "CEDAR_MANAGED_MCP": "1"},
         )
         try:
             # 整个连接生命周期都在 _run 这一个 Task 内，enter/exit 不会跨 Task
@@ -147,12 +152,18 @@ class MCPToolClient:
         finally:
             self._connected = False
 
-    async def call_tool(self, name: str, arguments: dict) -> str:
+    async def call_tool(self, name: str, arguments: dict, *, version=None) -> str:
+        if name == "rebuild_knowledge":
+            _, started = await asyncio.to_thread(start_rebuild, get_active_workspace())
+            return "已启动后台索引重建" if started else "已有重建任务正在进行"
         if not self.session:
             raise RuntimeError("MCP 客户端尚未连接")
+        meta = {"cedar_workspace": str(get_active_workspace()), "cedar_account": account_id()}
+        if version:
+            meta["cedar_manifest"] = version
         try:
             result = await asyncio.wait_for(
-                self.session.call_tool(name, arguments), timeout=MCP_TOOL_TIMEOUT
+                self.session.call_tool(name, arguments, meta=meta), timeout=MCP_TOOL_TIMEOUT
             )
         except asyncio.TimeoutError:
             raise RuntimeError(
@@ -163,7 +174,8 @@ class MCPToolClient:
             text = getattr(content, "text", None)
             if text is not None:
                 parts.append(text)
-        return "\n".join(parts) if parts else "(工具无文本返回)"
+        text = "\n".join(parts) if parts else "(工具无文本返回)"
+        return f"Error: {text}" if result.is_error else text
 
     async def refresh_tools(self) -> None:
         """向 MCP server 重新拉取最新工具清单（自造新工具 create_tool 注册后热加载）。"""
@@ -219,7 +231,7 @@ MCP_CLIENT = MCPToolClient()
 #   - route_tools：条件边，根据上一条 assistant 消息决定走向（END / tools / approval）
 #
 # 写操作的「human-in-the-loop」用 LangGraph 原生的 interrupt() 实现，
-# 配合 MemorySaver checkpointer，使「请求 → 审批 → 续跑」能跨 HTTP 请求保存上下文。
+# 配合 SQLite checkpointer，使「请求 → 审批 → 续跑」能跨 HTTP 请求保存上下文。
 
 
 def _concat_messages(left, right):
@@ -233,6 +245,8 @@ class AgentState(TypedDict):
     perm: str
     verify_retries: int
     verify_decision: str
+    workspace: str
+    declined: bool
 
 
 SYSTEM_PROMPT = (
@@ -255,13 +269,6 @@ SYSTEM_PROMPT = (
     "To create a subdirectory use create_directory; note that write_file and move_file BOTH create "
     "missing parent directories automatically, so moving a file into a new folder can be done directly "
     "with one move_file(src, 'new_dir/filename') call without mkdir. Never invent tool names. "
-    "SELF-EXTENDING TOOLS: When existing tools are insufficient for a task (e.g. specialized batch processing, "
-    "custom conversions or calculations), you can create your own new tool with create_tool(name, description, "
-    "code, parameters). In 'code' write a Python function def run(...) (parameter names must match the "
-    "'parameters' JSON Schema properties); helper safe_path(rel) resolves paths safely inside the workspace and "
-    "WORKSPACE is the workspace Path. Once created, the new tool is registered immediately — call it directly by "
-    "its name in the NEXT turn. Creating a tool only registers it; you still must CALL the new tool and get a "
-    "successful result to finish the user's task. Never overwrite builtin tool names. "
     "When the user asks about the *content* of documents or code in the workspace "
     "(e.g. 'what does this doc say', 'where is X defined', 'how does this feature work'), "
     "you should first call the search_knowledge tool to retrieve relevant snippets, then answer "
@@ -277,8 +284,6 @@ SYSTEM_PROMPT = (
     "Before ending your turn, verify your own result: if the user asked to create/move/edit/delete and you "
     "only ran read-only tools (like list_directory or read_file), or you only described what you plan to do "
     "without calling the tools, the task is NOT done — call the real tools now. "
-    "Custom tools you create with create_tool are treated as potentially mutating: they run through the "
-    "same permission approval / auto-approval gate as file mutations. "
     "DISK TRUTH CHECK: After deleting, moving, or modifying files/directories — and whenever the user asks "
     "whether an operation succeeded or you are unsure about a result — you MUST call list_directory or "
     "file_info first to check the actual target path on disk before answering. Never reply 'I cannot confirm' "
@@ -286,48 +291,34 @@ SYSTEM_PROMPT = (
     "PLAIN TEXT REPLIES ONLY: Always write your reply to the user as plain natural language in the user's "
     "language. NEVER wrap your reply in a JSON object envelope such as {{\"message\": ...}}, {{\"response\": ...}}, "
     "or {{\"error\": ...}} — JSON is only for tool calls, never for conversational answers. "
-    "LOOP AVOIDANCE: Never call create_tool more than twice in one task to repeatedly rewrite the SAME tool. "
-    "In a custom tool's code, always declare parameters exactly matching def run(...) and in parameters JSON Schema "
-    "put those params in required. For deletion tools, code must handle missing target gracefully "
-    "(e.g. use shutil.rmtree(path) for existing directories and return a clear message instead of raising error "
-    "when path does not exist). If a tool reports FileNotFoundError or 'does not exist' on a delete target, "
-    "the directory/file is ALREADY deleted: verify once with list_directory and report success/already-absent "
-    "in plain Chinese — never keep rewriting tools for a path that is already gone. "
-    "Answer concisely."
+    "Respect denied operations. Never retry a rejected change. Answer concisely."
 )
+if CUSTOM_TOOLS_ENABLED:
+    SYSTEM_PROMPT += (
+        " When necessary create_tool can register a Python function def run(...) with a matching "
+        "JSON schema. Use safe_path(rel) for workspace paths. Creation and execution both require "
+        "explicit human approval. Registration does not execute the tool."
+    )
 
 
 _TEXT_TOOL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 
 
-def _known_tool_names() -> set:
-    try:
-        from backend.tools.custom_factory import custom_tool_names
-        custom_names = custom_tool_names()
-    except Exception:
-        custom_names = set()
-    names = {t["function"]["name"] for t in MCP_CLIENT.openai_tools if "function" in t}
-    if names:
-        return names | custom_names
-    # MCP 尚未完成首次 list_tools 时的兜底白名单，避免冷启动阶段解析失效
-    return {
-        "read_file", "write_file", "create_directory", "list_directory", "search_knowledge",
-        "rebuild_knowledge", "grep_search", "file_info", "git_status", "git_diff",
-        "replace_in_file", "move_file", "delete_file", "create_tool",
-    } | custom_names
-
-
 def _custom_names() -> set:
-    try:
-        from backend.tools.custom_factory import custom_tool_names
-        return set(custom_tool_names())
-    except Exception:
-        return set()
+    return custom_tool_names() if CUSTOM_TOOLS_ENABLED else set()
+
+
+def _known_tool_names() -> set:
+    names = {t["function"]["name"] for t in MCP_CLIENT.openai_tools if "function" in t}
+    allowed = BUILTIN_TOOL_NAMES | ({"create_tool"} | _custom_names() if CUSTOM_TOOLS_ENABLED else set())
+    return names & allowed if names else allowed
 
 
 def _needs_approval_for(name: str) -> bool:
     """内置写工具与 create_tool，以及所有自定义工具（代码有文件系统能力，不能当只读直通）。"""
-    return name in APPROVAL_TOOLS or name in _custom_names()
+    return name in MUTATING_TOOLS or (
+        CUSTOM_TOOLS_ENABLED and name not in BUILTIN_TOOL_NAMES and name in _known_tool_names()
+    )
 
 
 def _is_tool_error_result(result: str) -> bool:
@@ -853,13 +844,11 @@ async def _run_one_tool(tc: dict, ctx: Optional[dict]) -> dict:
     if ctx is not None:
         ctx["steps"].append(step)
     _emit(ctx, {"type": "tool_start", "id": tid, "tool": name, "desc": desc})
-    if name not in _known_tool_names():
+    if name not in BUILTIN_TOOL_NAMES - MUTATING_TOOLS or name not in _known_tool_names():
         known_list = "、".join(sorted(_known_tool_names()))
         result = (
             f"Error: 工具 '{name}' 不存在，调用被拒绝执行。当前可用工具只有：{known_list}。"
-            "提示：write_file 和 move_file 会自动创建目标父目录；如果现有工具都无法完成你的需求，"
-            "可以先调用 create_tool 自己编写一个新工具（定义 def run(...)），下一轮再调用这个新工具。"
-            "请改用以上真实存在的工具或先创建新工具来完成任务。"
+            "请只使用当前已注册的工具，无法完成时说明限制。"
         )
         ok = False
     else:
@@ -868,10 +857,6 @@ async def _run_one_tool(tc: dict, ctx: Optional[dict]) -> dict:
         except Exception as e:
             result = f"Error calling {name}: {e}"
         ok = not _is_tool_error_result(result)
-    if name == "create_tool" and ok:
-        await MCP_CLIENT.refresh_tools()
-        created_name = args.get("name") or ""
-        _emit_note(ctx, f"新工具 '{created_name}' 已热挂载进工具集，当前可用工具共 {len(MCP_CLIENT.openai_tools)} 个，下一轮可直接调用。")
     step["state"] = "ok" if ok else "err"
     dt = time.monotonic() - t0
     brief = re.sub(r"\s+", " ", result).strip()
@@ -885,8 +870,9 @@ async def _run_one_tool(tc: dict, ctx: Optional[dict]) -> dict:
 def _parse_args(tc: dict) -> dict:
     raw = tc.get("function", {}).get("arguments") or "{}"
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
+        args = raw if isinstance(raw, dict) else json.loads(raw)
+        return args if isinstance(args, dict) else {}
+    except (json.JSONDecodeError, TypeError):
         return {}
 
 
@@ -924,6 +910,9 @@ def _approval_item(tc: dict) -> dict:
     }
     if name not in APPROVAL_TOOLS:
         item["mode"] = "custom"
+        manifest = load_manifest(name) or {}
+        item["code"] = manifest.get("code", "")
+        item["version"] = manifest_version(manifest)
         item["path"] = args.get("path") or args.get("src") or ""
         item["content"] = json.dumps(args, ensure_ascii=False, indent=2)
     elif name == "create_tool":
@@ -937,6 +926,7 @@ def _approval_item(tc: dict) -> dict:
         item["content"] = args.get("content", "")
     elif name == "replace_in_file":
         item["mode"] = "replace"
+        item["replace_all"] = bool(args.get("replace_all"))
         item["old_text"] = args.get("old_text", "")
         item["content"] = args.get("new_text", "")
     elif name == "move_file":
@@ -960,7 +950,11 @@ async def _exec_approved_one(tc: dict, ctx: Optional[dict], note_prefix: str) ->
     desc = _tool_desc(args)
     _emit(ctx, {"type": "tool_start", "id": tc["id"], "tool": name, "desc": desc})
     try:
-        result = await MCP_CLIENT.call_tool(name, args)
+        if name in APPROVAL_TOOLS:
+            result = await MCP_CLIENT.call_tool(name, args)
+        else:
+            version = ctx["approved_versions"][tc["id"]]
+            result = await MCP_CLIENT.call_tool(name, args, version=version)
     except Exception as e:
         result = f"Error executing {name}: {e}"
     ok = not _is_tool_error_result(result)
@@ -977,63 +971,54 @@ async def _exec_approved_one(tc: dict, ctx: Optional[dict], note_prefix: str) ->
 
 
 async def approval_node(state: AgentState, config: RunnableConfig):
-    """节点：处理变更类工具的执行策略与人工审批（interrupt HITL）。
-
-    - 同一批次里的只读工具始终直接执行；
-    - 沙箱权限 perm=ask（始终询问）：write/replace/move/delete 通过 interrupt() 暂停等用户逐项确认；
-    - 沙箱权限 perm=auto（帮我批准）：不发起中断，直接在工作区沙箱内自动批准并执行（删除仍先自动备份）。
-    """
+    """只有首次进入节点前持久化的策略能触发自动批准。恢复时先读取用户决定。"""
     ctx = _ctx_from_config(config)
-    last = (state.get("messages") or [])[-1]
-    tool_calls = last.get("tool_calls") or []
-    write_calls = [tc for tc in tool_calls if _needs_approval_for(tc["function"]["name"])]
-    other_calls = [tc for tc in tool_calls if not _needs_approval_for(tc["function"]["name"])]
+    calls = state["messages"][-1]["tool_calls"]
+    writes = [tc for tc in calls if _needs_approval_for(tc["function"]["name"])]
+    write_ids = {tc["id"] for tc in writes}
+    if len({tc["id"] for tc in calls}) != len(calls):
+        raise ValueError("同批工具调用 ID 重复，已停止执行")
 
+    # 混合批次中只要有自定义代码，整批都进入人工审批。
+    auto = state.get("perm") == "auto" and all(
+        tc["function"]["name"] in MUTATING_TOOLS for tc in writes
+    )
+    decision = {"action": "approve"}
+    if not auto:
+        _emit(ctx, {"type": "status", "label": f"等待变更审批（{len(writes)} 项）"})
+        decision = interrupt({
+            "type": "approval", "writes": [_approval_item(tc) for tc in writes],
+            "workspace": str(get_active_workspace()),
+        }) or {}
+
+    # LangGraph 恢复会重跑节点，所有有副作用的调用必须位于 interrupt 之后。
     results = []
-    for tc in other_calls:
-        results.append(await _run_one_tool(tc, ctx))
-
-    if write_calls:
-        perm_mode = ((config or {}).get("configurable") or {}).get("perm") or state.get("perm", "ask")
-        if perm_mode == "auto":
-            _emit(ctx, {"type": "status", "label": f"帮我批准：自动执行 {len(write_calls)} 项变更…"})
-            if not (ctx and ctx.get("resuming")):
-                _emit_note(ctx, f"当前为「帮我批准」模式，{len(write_calls)} 项变更自动放行（仅限工作区内，删除前仍自动备份）。")
-            for tc in write_calls:
-                results.append(await _exec_approved_one(tc, ctx, "自动批准执行"))
-            return {"messages": results, "verify_retries": 0}
-
-        # perm == ask：始终询问，进入人工审批闸门
-        _emit(ctx, {"type": "status", "label": f"等待变更审批（{len(write_calls)} 项）"})
-        writes = [_approval_item(tc) for tc in write_calls]
-        if not (ctx and ctx.get("resuming")):
-            _emit_note(ctx, f"已生成 {len(write_calls)} 项文件变更提案，进入人工审批闸门，未确认前不改磁盘。")
-        decision = interrupt({"type": "approval", "writes": writes, "workspace": str(get_active_workspace())}) or {}
-        action = decision.get("action")
-        per_write = decision.get("decisions") or {}
-        for tc in write_calls:
-            if action == "approve":
-                allowed = True
-            elif action == "partial":
-                allowed = bool(per_write.get(tc["id"], False))
+    declined = succeeded = failed = 0
+    for tc in calls:
+        if tc["id"] not in write_ids:
+            results.append(await _run_one_tool(tc, ctx))
+            continue
+        allowed = decision.get("action") == "approve" or (
+            decision.get("action") == "partial" and
+            decision.get("decisions", {}).get(tc["id"]) is True
+        )
+        if allowed:
+            result = await _exec_approved_one(tc, ctx, "自动批准执行" if auto else "审批通过")
+            if _is_tool_error_result(result["content"]):
+                failed += 1
             else:
-                allowed = False
-            name = tc["function"]["name"]
-            verb = _ACTION_VERB.get(name, "执行自定义工具" if name in _custom_names() else "变更")
-            desc = _tool_desc(_parse_args(tc))
-            if allowed:
-                results.append(await _exec_approved_one(tc, ctx, "审批通过"))
-            else:
-                _emit_note(ctx, f"用户拒绝了{verb} {desc}，磁盘未做改动。")
-                results.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": "Error: user denied this operation.",
-                    }
-                )
-
-    return {"messages": results, "verify_retries": 0}
+                succeeded += 1
+        else:
+            declined += 1
+            result = {"role": "tool", "tool_call_id": tc["id"], "content": "Error: user denied this operation."}
+        results.append(result)
+    if declined:
+        # 拒绝是本轮终止条件，不能让模型或完成度检查重新发起被拒绝的操作。
+        summary = f"本批变更已结束。成功 {succeeded} 项，失败 {failed} 项，按你的决定跳过 {declined} 项。"
+        results.append({"role": "assistant", "content": summary})
+        if ctx is not None:
+            ctx["incomplete"] = bool(failed)
+    return {"messages": results, "verify_retries": 0, "declined": bool(declined)}
 
 
 # 用户在表达「变更类任务」意图的常见词（新建目录/移动/写入/修改/删除等），用于 verify 节点核对是否只跑了只读工具
@@ -1101,16 +1086,14 @@ def _turn_audit(messages: list) -> dict:
             break
     tail = messages[last_user_idx + 1:] if last_user_idx >= 0 else messages
     tc_map = {}
-    ordered_ids = []
-    results_by_id = {}
+    results = []
     for m in tail:
         for tc in m.get("tool_calls") or []:
-            tc_map[tc.get("id")] = tc.get("function", {}).get("name", "")
+            tc_map[tc.get("id")] = tc
         if m.get("role") == "tool":
-            tid = m.get("tool_call_id")
-            if tid not in results_by_id:
-                ordered_ids.append(tid)
-            results_by_id[tid] = str(m.get("content") or "")
+            # 不同轮次的模型可能复用调用 ID，按实际执行顺序匹配。
+            tc = tc_map.pop(m.get("tool_call_id"), {})
+            results.append((tc, str(m.get("content") or "")))
 
     executed_names = []
     mutating_ok = 0
@@ -1122,15 +1105,23 @@ def _turn_audit(messages: list) -> dict:
     target_missing_seen = False
     last_err_text = ""
     denied = False
-    for tid in ordered_ids:
-        content = results_by_id[tid]
-        name = tc_map.get(tid, "")
+    failed_changes = {}
+    custom_names = _custom_names()
+    for tc, content in results:
+        name = tc.get("function", {}).get("name", "")
         executed_names.append(name)
         is_err = _is_tool_error_result(content)
         if is_err:
             last_err_text = content[:220]
-        if name == "create_tool" and not is_err:
-            create_tool_ok += 1
+        if name in APPROVAL_TOOLS or name in custom_names:
+            # 只用相同操作的成功重试消除失败，避免同文件另一处改动掩盖错误。
+            args = _parse_args(tc)
+            key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+            if is_err:
+                target = args.get("path") or args.get("src") or args.get("name") or ""
+                failed_changes[key] = f"{name} {target}".strip()[:180]
+            else:
+                failed_changes.pop(key, None)
         if re.search(r"(does not exist|No such file|FileNotFoundError|目录不存在|文件不存在|不存在)", content, re.I):
             target_missing_seen = True
         if "user denied" in content:
@@ -1139,7 +1130,8 @@ def _turn_audit(messages: list) -> dict:
             state_check_ok += 1
         if name == "create_tool" and not is_err:
             tool_created_ok += 1
-        elif name in MUTATING_TOOLS or (name in _custom_names() and name != "create_tool"):
+            create_tool_ok += 1
+        elif name in MUTATING_TOOLS or name in custom_names:
             if is_err:
                 mutating_err += 1
             else:
@@ -1159,6 +1151,7 @@ def _turn_audit(messages: list) -> dict:
         "mutating_ok": mutating_ok,
         "tool_created_ok": tool_created_ok,
         "mutating_err": mutating_err,
+        "failed_changes": list(failed_changes.values()),
         "read_only_ok": read_only_ok,
         "state_check_ok": state_check_ok,
         "create_tool_ok": create_tool_ok,
@@ -1241,6 +1234,20 @@ async def verify_node(state: AgentState, config: RunnableConfig):
     unmet, reason = _verify_diagnose(aud)
     iters = int(state.get("iterations", 0) or 0)
 
+    failures = aud["failed_changes"]
+    if failures and (aud["mutating_ok"] or not unmet):
+        # 已成功的写入可能不可重复，不能让模型重新执行整批操作。
+        details = "、".join(failures[:5]) + (" 等" if len(failures) > 5 else "")
+        summary = f"任务未完全完成。有 {len(failures)} 项变更失败且未确认重试成功，包括 {details}。请查看工具轨迹。"
+        if ctx is not None:
+            ctx.update(incomplete=True, answer_text=summary)
+        _emit(ctx, {"type": "answer", "text": summary})
+        return {
+            "messages": [{"role": "assistant", "content": summary}],
+            "verify_decision": END,
+            "verify_retries": retries,
+        }
+
     if not unmet:
         return {"verify_decision": END, "verify_retries": retries}
 
@@ -1275,8 +1282,8 @@ async def verify_node(state: AgentState, config: RunnableConfig):
             "请你立即调用可用的真实工具完成剩余变更，拿到工具成功返回后再向用户确认结果。"
             "可用指引：新建目录用 create_directory；把文件移到新子目录可直接调用一次 "
             "move_file(src='原文件.svg', dst='tree/原文件.svg')（move_file 会自动创建目标父目录）；"
-            "写文件用 write_file 同样会自动创建父目录。若现有工具确实都无法完成该任务，先用 create_tool "
-            "编写自定义工具（定义 def run(...)）再调用新工具执行（自定义工具需经权限审批/自动批准后执行）。"
+            "写文件用 write_file 同样会自动创建父目录。若现有工具无法完成该任务，"
+            "请如实说明限制，不得绕开审批。"
             "若要确认删除/移动是否成功，立即调用 list_directory（path 传 '.' 或父目录）或 file_info 查看目标路径是否还在，"
             "不要只凭之前的工具返回猜测。最终回复必须用自然语言中文直接说明结果，禁止用 {message/error/response} 之类的 JSON 包装。"
             "禁止只写计划或工具 JSON 文字而不发起调用，禁止假称已完成。"
@@ -1349,7 +1356,7 @@ def _build_graph(checkpointer):
         {"tools": "tools", "approval": "approval", "verify": "verify", "finalize": "finalize"},
     )
     builder.add_edge("tools", "call_model")
-    builder.add_edge("approval", "call_model")
+    builder.add_conditional_edges("approval", lambda state: END if state.get("declined") else "call_model", ["call_model", END])
     builder.add_conditional_edges(
         "verify",
         route_after_verify,
@@ -1382,6 +1389,15 @@ async def _get_graph():
     return GRAPH
 
 
+async def close_agent():
+    global GRAPH
+    await MCP_CLIENT.close()
+    async with _GRAPH_LOCK:
+        if GRAPH is not None:
+            await GRAPH.checkpointer.conn.close()
+            GRAPH = None
+
+
 async def ensure_connected():
     if not LLM_API_KEY:
         raise RuntimeError(
@@ -1400,6 +1416,10 @@ def _extract_reply(messages: list) -> str:
     return "已达到最大工具调用轮次，模型未能给出最终答复。"
 
 
+class TaskConflict(ValueError):
+    """会话、工作区或待审批批次已发生变化。"""
+
+
 async def run_agent_graph(
     message: str = None,
     session_id: str = None,
@@ -1408,6 +1428,7 @@ async def run_agent_graph(
     decisions: dict = None,
     perm: str = None,
     _ctx: dict = None,
+    approval_id: str = None,
 ) -> dict:
     """运行 Agent（LangGraph 图编排 + MCP 工具）。
 
@@ -1415,16 +1436,51 @@ async def run_agent_graph(
       - {"reply": "...", "steps": [...]}               正常结束
       - {"need_approval": True, "action": {...}, "steps": [...]}  需要用户确认写操作
     """
+    with workspace_scope(get_active_workspace()):
+        return await _run_bound_task(message, session_id, approve, deny, decisions, perm, _ctx, approval_id)
+
+
+async def _run_bound_task(message, session_id, approve, deny, decisions, perm, _ctx, approval_id):
     await ensure_connected()
     graph = await _get_graph()
     thread_key = session_id or "default"
     perm_val = perm if perm in ("ask", "auto") else "ask"
-    config = {"configurable": {"thread_id": thread_key, "perm": perm_val}}
+    config = {"configurable": {"thread_id": thread_key}}
+    if thread_key in _RUN_CTX:
+        raise TaskConflict("该会话已有任务正在执行")
+    if sum((bool(message), bool(approve), bool(deny), decisions is not None)) != 1:
+        raise TaskConflict("请提交一项明确的消息或审批决定")
     ctx = _ctx if _ctx is not None else _new_ctx(None)
-    ctx["resuming"] = bool(approve or deny or decisions is not None)
+    resuming = bool(approve or deny or decisions is not None)
     _RUN_CTX[thread_key] = ctx
 
     try:
+        previous = await graph.aget_state(config)
+        ws = get_active_workspace()
+        if not workspace_available(ws):
+            raise TaskConflict("请先选择有效工作目录")
+        pending = [i for task in previous.tasks for i in task.interrupts]
+        bound = previous.values.get("workspace")
+        if bound and bound != str(ws):
+            raise TaskConflict("此会话属于其他工作区，请切回原项目或新建会话")
+        if resuming:
+            if len(pending) != 1 or pending[0].value.get("workspace") != str(ws):
+                raise TaskConflict("没有属于当前工作区的待审批操作")
+            if approval_id is not None and approval_id != pending[0].id:
+                raise TaskConflict("审批卡已失效，请查看最新任务")
+            ctx["approved_versions"] = {}
+            for item in pending[0].value["writes"]:
+                if decisions is not None and not decisions.get(item["tool_call_id"]):
+                    continue
+                if item["mode"] in ("tool", "custom") and not CUSTOM_TOOLS_ENABLED and not deny:
+                    raise TaskConflict("自定义工具未启用，请拒绝原操作")
+                if item["mode"] == "custom" and not deny:
+                    manifest = load_manifest(item["tool"]) or {}
+                    if not item.get("code") or item.get("version") != manifest_version(manifest):
+                        raise TaskConflict("工具代码已改变，请拒绝并重新发起")
+                    ctx["approved_versions"][item["tool_call_id"]] = item["version"]
+        elif pending:
+            raise TaskConflict("请先处理待审批操作，或新建会话")
         if decisions is not None:
             await graph.ainvoke(
                 Command(resume={"action": "partial", "decisions": decisions}), config
@@ -1433,25 +1489,21 @@ async def run_agent_graph(
             decision = {"action": "approve" if approve else "deny"}
             await graph.ainvoke(Command(resume=decision), config)
         elif message:
-            await graph.ainvoke(
-                {"messages": [{"role": "user", "content": message}], "iterations": 0, "perm": perm_val, "verify_retries": 0},
-                config,
-            )
+            await graph.ainvoke({
+                "messages": [{"role": "user", "content": message}],
+                "iterations": 0, "perm": perm_val, "workspace": str(ws),
+                "declined": False, "verify_retries": 0,
+            }, config)
         else:
             raise ValueError("缺少 message 或 approve/deny/decisions 参数")
 
         snapshot = await graph.aget_state(config)
         steps_out = [dict(s) for s in ctx.get("steps", [])]
         if snapshot.next:
-            values = [i.value for t in snapshot.tasks for i in t.interrupts]
-            if len(values) == 1:
-                payload = values[0]
-            else:
-                merged_writes = []
-                for v in values:
-                    if isinstance(v, dict) and v.get("type") == "approval":
-                        merged_writes.extend(v.get("writes") or [])
-                payload = {"type": "approval", "writes": merged_writes, "workspace": str(get_active_workspace())}
+            interrupts = [i for task in snapshot.tasks for i in task.interrupts]
+            if len(interrupts) != 1:
+                raise TaskConflict("任务状态异常，请重新发起任务")
+            payload = {**interrupts[0].value, "approval_id": interrupts[0].id}
             return {"need_approval": True, "action": payload, "steps": steps_out}
 
         messages = snapshot.values.get("messages", [])
@@ -1468,6 +1520,7 @@ async def stream_agent_graph(
     deny: bool = False,
     decisions: dict = None,
     perm: str = None,
+    approval_id: str = None,
 ):
     """流式包装器：在独立任务里驱动同一张 LangGraph 图，边跑边 yield SSE 事件 dict。
 
@@ -1485,6 +1538,7 @@ async def stream_agent_graph(
             decisions=decisions,
             perm=perm,
             _ctx=ctx,
+            approval_id=approval_id,
         )
     )
     try:
@@ -1502,6 +1556,8 @@ async def stream_agent_graph(
     except asyncio.CancelledError:
         task.cancel()
         raise
+    except TaskConflict as e:
+        yield {"type": "error", "detail": str(e)}
     except Exception as e:
         traceback.print_exc()
         if not task.done():

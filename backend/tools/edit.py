@@ -1,6 +1,9 @@
+from backend.storage import atomic_text
 from backend.config import get_active_workspace, ensure_within_workspace
+from backend.tools._mutation import workspace_mutation
 
 
+@workspace_mutation
 def replace_in_file(path: str, old_text: str, new_text: str, replace_all: bool = False) -> dict:
     """在工作区内对文件做精确文本替换（默认要求 old_text 唯一出现）。
 
@@ -30,8 +33,7 @@ def replace_in_file(path: str, old_text: str, new_text: str, replace_all: bool =
 
     updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
     replaced = count if replace_all else 1
-    with target.open("w", encoding="utf-8", newline="") as f:
-        f.write(updated)
+    atomic_text(target, updated)
 
     return {
         "status": "ok",

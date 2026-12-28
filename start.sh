@@ -11,41 +11,23 @@ if [ ! -d "$VENV_DIR" ]; then
     exit 1
 fi
 PYTHON="$VENV_DIR/bin/python"
-PIP="$VENV_DIR/bin/pip"
 
 echo "=========================================="
 echo "  Cedar · 启动检查"
 echo "=========================================="
 echo ""
 
-# 显示工作区信息（实际工作目录由前端「设置工作目录」选择，或回退到 config 默认）
-WORKSPACE=$(grep "^AGENT_WORKSPACE=" .env 2>/dev/null | cut -d= -f2)
-if [ -z "$WORKSPACE" ]; then
-    WORKSPACE="（未固定；将由前端选择或回退到 config 默认 workspace/）"
-fi
-echo "✓ 工作区: $WORKSPACE"
-echo "  提示: 启动后请在前端「工作目录 · 切换目录」选择工作目录"
+echo "✓ Python: $("$PYTHON" --version)"
+echo "  工作目录按账号保存，登录后可在工作台切换。"
 
-# 检查 Python 环境
-echo "✓ Python: $($PYTHON --version)"
-
-# 检查依赖（含 MCP 模式所需的 openai / python-dotenv / mcp）
-echo ""
-echo "检查依赖..."
-MISSING=""
-for pkg in fastapi uvicorn pydantic openai python-dotenv mcp; do
-    if $PYTHON -c "import $pkg" 2>/dev/null; then
-        echo "  ✓ $pkg"
-    else
-        echo "  ✗ $pkg (缺失)"
-        MISSING="$MISSING $pkg"
-    fi
-done
-
-if [ -n "$MISSING" ]; then
-    echo ""
-    echo "安装缺失的依赖..."
-    $PIP install $MISSING -q
+# 分发包名与导入名并不总是相同（例如 python-dotenv 导入为 dotenv）。
+# 通过项目依赖清单补齐缺失模块，避免每次离线启动都触发 pip。
+if ! "$PYTHON" -c 'import fastapi, uvicorn, pydantic, openai, dotenv, numpy, aiosqlite, langchain_core, httpx
+from mcp.server.mcpserver import MCPServer
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import StateGraph' 2>/dev/null; then
+    echo "检查并安装项目依赖..."
+    "$PYTHON" -m pip install -r requirements.txt || exit 1
 fi
 
 echo ""
@@ -58,4 +40,4 @@ echo ""
 # 工作目录现在由前端「设置工作目录」选择（可能是你的真实目录），
 # 启动时不应对任何目录做删除操作，避免误删用户文件。
 
-$PYTHON backend/main.py
+exec "$PYTHON" backend/main.py

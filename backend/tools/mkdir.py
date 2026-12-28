@@ -1,6 +1,8 @@
 from backend.config import get_active_workspace, ensure_within_workspace
+from backend.tools._mutation import workspace_mutation
 
 
+@workspace_mutation
 def create_directory(path: str) -> dict:
     """在工作区内新建子目录（支持多级目录递归创建，已存在时幂等返回成功）。"""
     ws = get_active_workspace().resolve()

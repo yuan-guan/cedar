@@ -1,5 +1,5 @@
 import sys
-import urllib.request
+import os
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -16,7 +16,9 @@ from mcp.server.mcpserver import MCPServer
 from backend.tools.read import read_file
 from backend.tools.write import write_file
 from backend.tools.list import list_directory
-from backend.tools.kb import search_knowledge, rebuild_knowledge
+from backend.tools.kb import search_knowledge
+from backend.config import CUSTOM_TOOLS_ENABLED, workspace_scope, get_active_workspace, workspace_available
+from backend.kb_job import start_rebuild
 from backend.tools.search import grep_search
 from backend.tools.info import file_info
 from backend.tools.git import git_status, git_diff
@@ -25,29 +27,29 @@ from backend.tools.move import move_file
 from backend.tools.mkdir import create_directory
 from backend.tools.delete import delete_file
 
-# 后端主进程提供 /api/kb/rebuild（后台异步重建）；本子进程把重建请求转过去，
-# 从而避免在本进程里同步阻塞 Agent。端口与 main.py 保持一致。
-_REBUILD_URL = "http://127.0.0.1:3200/api/kb/rebuild"
+
+class WorkspaceServer(MCPServer):
+    """内置客户端从协议元数据绑定任务目录，模型无法通过工具参数选择根目录。"""
+
+    async def call_tool(self, name, arguments, context=None):
+        if os.getenv("CEDAR_MANAGED_MCP") == "1":
+            meta = context.request_context.meta or {}
+            ws = Path(meta["cedar_workspace"])
+            if not workspace_available(ws):
+                raise ValueError("任务工作区不可用")
+            token = approved_manifest.set(meta.get("cedar_manifest"))
+            try:
+                with workspace_scope(ws, meta["cedar_account"]):
+                    return await super().call_tool(name, arguments, context)
+            finally:
+                approved_manifest.reset(token)
+        with workspace_scope() as ws:
+            if not workspace_available(ws):
+                raise ValueError("工作目录不可用，请重新选择")
+            return await super().call_tool(name, arguments, context)
 
 
-def _trigger_backend_rebuild() -> bool:
-    """尽力把重建任务转发给后端主进程（让它后台异步执行）。成功返回 True。"""
-    try:
-        req = urllib.request.Request(
-            _REBUILD_URL,
-            data=b"{}",
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return 200 <= resp.status < 300
-    except Exception:
-        # 后端不可达（如本 MCP 服务端被外部客户端独立直连）：交给下方本地同步兜底
-        return False
-
-
-# 创建 MCP 服务端：这里只声明「工具」，工具的实现复用 backend/tools 里的同一套逻辑
-mcp = MCPServer(name="readwrite-agent")
+mcp = WorkspaceServer(name="cedar")
 
 
 def _safe(fn, *args, **kwargs) -> Any:
@@ -111,15 +113,12 @@ def tool_search_knowledge(query: str, top_k: int = 5) -> str:
     description="重新索引工作区的全部文本 / Markdown 文件（用户大量增改文件后调用以刷新知识库）。",
 )
 def tool_rebuild_knowledge() -> str:
-    """清空并重建知识库索引。优先转发到后端主进程做后台异步构建（不阻塞 Agent），
-    后端不可达时退回本地同步重建。"""
-    if _trigger_backend_rebuild():
-        return "已触发后台重建知识库索引（后端异步执行，可在前端侧边栏查看进度）。"
+    """独立 stdio 客户端在本进程调度，Cedar 对话由后端直接调度。"""
     try:
-        n = rebuild_knowledge()
-        return f"知识库已重建，共索引 {n} 个文本片段。"
-    except Exception as e:
-        return f"重建知识库失败: {e}"
+        _, started = start_rebuild(get_active_workspace())
+        return "已启动后台索引重建" if started else "已有重建任务正在进行"
+    except Exception as exc:
+        return f"Error: 重建知识库失败: {exc}"
 
 
 @mcp.tool(
@@ -205,7 +204,7 @@ def tool_move_file(src: str, dst: str, overwrite: bool = False) -> Any:
     name="delete_file",
     description=(
         "删除工作区内单个指定文件（不支持删除目录或符号链接）。"
-        "安全机制：执行前会先把原文件备份到项目本地回收目录（.kb/_trash），删错可恢复。"
+        "安全机制：执行前会先把原文件备份到本地回收目录（默认 ~/.cedar/trash），删错可恢复。"
         "注意：这是不可逆风险操作，必须经用户人工审批后才执行。path 为相对工作区的文件路径。"
     ),
 )
@@ -218,6 +217,7 @@ def tool_delete_file(path: str) -> Any:
 # 保存后当场注册进运行中的 MCP server，客户端热刷新 list_tools 后即可直接调用。
 # ---------------------------------------------------------------------------
 from backend.tools.custom_factory import (  # noqa: E402
+    RESERVED_TOOL_NAMES, approved_manifest,
     build_typed_wrapper,
     create_tool as _create_tool_impl,
     execute_custom_tool as _execute_custom_tool,
@@ -228,6 +228,8 @@ from backend.tools.custom_factory import (  # noqa: E402
 def _mount_custom_tool(manifest: dict) -> None:
     """把一份自定义工具 manifest 动态挂载为运行中 MCP server 的原生工具（支持同名热替换）。"""
     name = manifest["name"]
+    if not CUSTOM_TOOLS_ENABLED or name in RESERVED_TOOL_NAMES:
+        raise ValueError("禁止加载此自定义工具")
     invoke = (lambda kw, _n=name: _execute_custom_tool(_n, kw))
     wrapper_fn, _ = build_typed_wrapper(name, manifest.get("parameters") or {}, invoke)
     try:
@@ -252,7 +254,7 @@ def _mount_custom_tool(manifest: dict) -> None:
         "parameters 为入参 JSON Schema，形如 {\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"...\"}},\"required\":[\"pattern\"]}；"
         "overwrite 为 True 时覆盖同名自定义工具（用于修复报错逻辑）；timeout 为单次执行超时秒数（2~60，默认25）。"
         "创建成功后下一轮即可直接用新工具名发起原生工具调用；工具运行报错时会返回详细错误供你修改。"
-        "禁止覆盖内置工具名。注意：这是创建可执行能力的变更操作，需审批或自动批准。"
+        "禁止覆盖内置工具名。注意：这是创建可执行能力的变更操作，在 Cedar 对话中需单独人工审批。"
     ),
 )
 def tool_create_tool(
@@ -283,11 +285,13 @@ def tool_create_tool(
 
 
 # 启动时自动加载历史已创建的自定义工具，保证跨进程重启后依然可用
-for _m in _list_custom_manifests():
+if not CUSTOM_TOOLS_ENABLED:
+    mcp.remove_tool("create_tool")
+for _m in _list_custom_manifests() if CUSTOM_TOOLS_ENABLED else ():
     try:
         _mount_custom_tool(_m)
     except Exception as _e:
-        print(f"[custom-tools] 挂载 {_m.get('name')} 失败: {_e}")
+        print(f"[custom-tools] 挂载 {_m.get('name')} 失败: {_e}", file=sys.stderr)
 
 
 def run_server() -> None:

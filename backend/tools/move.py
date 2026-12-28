@@ -1,9 +1,10 @@
 import shutil
-from pathlib import Path
 
 from backend.config import get_active_workspace, ensure_within_workspace
+from backend.tools._mutation import workspace_mutation
 
 
+@workspace_mutation
 def move_file(src: str, dst: str, overwrite: bool = False) -> dict:
     """在工作区内移动或重命名文件/目录（src → dst，均须在沙箱工作区内）。"""
     ws = get_active_workspace().resolve()
@@ -29,9 +30,12 @@ def move_file(src: str, dst: str, overwrite: bool = False) -> dict:
     if existed:
         if d.is_dir():
             raise IsADirectoryError("出于安全考虑，不支持覆盖已存在的目录，请先换一个目标目录名")
-        d.unlink()
-
-    shutil.move(str(s), str(d))
+        if not s.is_file() or not d.is_file():
+            raise ValueError("仅支持普通文件之间的覆盖移动")
+        # 同一文件系统原子替换，跨卷覆盖安全失败，不预先删除目标。
+        s.replace(d)
+    else:
+        shutil.move(str(s), str(d))
     return {
         "status": "ok",
         "src": str(s.relative_to(ws)),

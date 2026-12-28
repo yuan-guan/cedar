@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from pathlib import Path
-from backend.agent import run_agent_graph, stream_agent_graph
+from backend.agent import TaskConflict, run_agent_graph, stream_agent_graph
 from backend.config import get_active_workspace
 
 router = APIRouter()
@@ -23,18 +23,12 @@ class ChatRequest(BaseModel):
     perm: Optional[str] = None
     # 审批恢复时前端传来的该批待确认变更所属工作区，用于拦截跨项目误执行
     workspace: Optional[str] = None
+    approval_id: Optional[str] = None
 
 
-def _guard_approval_workspace(req: ChatRequest) -> None:
-    if req.approve or req.deny or req.decisions is not None:
-        if req.workspace:
-            cur_ws = Path(get_active_workspace()).resolve()
-            ap_ws = Path(req.workspace).expanduser().resolve()
-            if ap_ws != cur_ws:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"跨项目审批已拦截：这批待确认变更属于 {ap_ws}，当前工作区是 {cur_ws}。请切回所属项目后再审批，避免写错目录。",
-                )
+def _guard_workspace(req: ChatRequest) -> None:
+    if req.workspace and Path(req.workspace).expanduser().resolve() != get_active_workspace():
+        raise HTTPException(status_code=409, detail="工作区已切换，请切回任务所属项目后再操作")
 
 
 def _scoped_sid(req: ChatRequest, request: Request) -> str:
@@ -46,7 +40,7 @@ def _scoped_sid(req: ChatRequest, request: Request) -> str:
 @router.post("/api/chat")
 async def api_chat(req: ChatRequest, request: Request):
     """非流式兼容接口：与流式接口共用同一张 LangGraph 图与 checkpoint。"""
-    _guard_approval_workspace(req)
+    _guard_workspace(req)
     try:
         result = await run_agent_graph(
             message=req.message,
@@ -55,6 +49,7 @@ async def api_chat(req: ChatRequest, request: Request):
             deny=req.deny,
             decisions=req.decisions,
             perm=req.perm,
+            approval_id=req.approval_id,
         )
         if result.get("need_approval"):
             return {
@@ -66,8 +61,11 @@ async def api_chat(req: ChatRequest, request: Request):
         return {
             "ok": True,
             "reply": result.get("reply", ""),
+            "incomplete": result.get("incomplete", False),
             "steps": result.get("steps", []),
         }
+    except TaskConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -81,7 +79,7 @@ async def api_chat_stream(req: ChatRequest, request: Request):
       answer_delta / answer / done / error
     空行与 `: ping` 注释行为心跳；done 携带与非流式接口兼容的最终字段。
     """
-    _guard_approval_workspace(req)
+    _guard_workspace(req)
     sid = _scoped_sid(req, request)
 
     async def _gen():
@@ -93,6 +91,7 @@ async def api_chat_stream(req: ChatRequest, request: Request):
                 deny=req.deny,
                 decisions=req.decisions,
                 perm=req.perm,
+                approval_id=req.approval_id,
             ):
                 if await request.is_disconnected():
                     break

@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import time
 import subprocess
 import sys
@@ -9,7 +8,11 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from backend.config import CEDAR_HOME, CEDAR_SESSIONS_DIR, get_active_workspace, set_active_workspace, project_session_dir, touch_project_session
+from backend.config import (
+    CEDAR_HOME, sessions_dir, get_active_workspace,
+    set_active_workspace, touch_project_session, workspace_available,
+)
+from backend.storage import atomic_text
 
 router = APIRouter()
 
@@ -22,6 +25,8 @@ class SetWorkspaceRequest(BaseModel):
 def api_get_workspace():
     """返回当前生效的工作区目录。"""
     ws = get_active_workspace()
+    if not workspace_available(ws):
+        return {"ok": True, "workspace": None, "cedar_home": str(CEDAR_HOME)}
     touch_project_session(ws)
     return {"ok": True, "workspace": str(ws), "cedar_home": str(CEDAR_HOME)}
 
@@ -98,7 +103,7 @@ class SyncSessionsRequest(BaseModel):
 
 @router.post("/api/sessions/sync")
 def api_sync_sessions(req: SyncSessionsRequest):
-    """把前端各项目的会话列表落盘到 ~/.cedar/sessions/<项目编码>/conversations.json。
+    """把前端各项目的会话列表落盘到 ~/.cedar/sessions/<账号>/<项目编码>/conversations.json。
 
     这样对话信息不只存在浏览器 localStorage 里，而是像 DSH 一样按项目存到用户家目录下。
     """
@@ -109,7 +114,7 @@ def api_sync_sessions(req: SyncSessionsRequest):
         if not isinstance(sessions, list):
             continue
         ws = Path(raw_path).expanduser().resolve()
-        pdir = project_session_dir(ws)
+        pdir = touch_project_session(ws)
         payload = {
             "path": str(ws),
             "updated_at": time.time(),
@@ -117,9 +122,7 @@ def api_sync_sessions(req: SyncSessionsRequest):
             "sessions": sessions,
         }
         f = pdir / "conversations.json"
-        tmp = pdir / f"conversations.json.tmp.{os.getpid()}"
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, f)
+        atomic_text(f, json.dumps(payload, ensure_ascii=False, indent=2))
         synced.append(str(pdir))
     return {"ok": True, "cedar_home": str(CEDAR_HOME), "synced_dirs": synced}
 
@@ -128,7 +131,9 @@ def api_sync_sessions(req: SyncSessionsRequest):
 def api_list_session_projects():
     """列出 ~/.cedar/sessions 下已落盘的项目目录及对话/索引概况。"""
     items = []
-    for d in sorted(CEDAR_SESSIONS_DIR.iterdir()):
+    root = sessions_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    for d in sorted(root.iterdir()):
         if not d.is_dir() or d.name.startswith("."):
             continue
         meta = {}
@@ -150,11 +155,11 @@ def api_list_session_projects():
             "key": d.name,
             "path": meta.get("path", ""),
             "sessions": conv_count,
-            "has_kb": (d / "kb" / "index.pkl").exists(),
+            "has_kb": (d / "kb" / "index.npz").exists(),
         })
     return {
         "ok": True,
         "cedar_home": str(CEDAR_HOME),
-        "sessions_root": str(CEDAR_SESSIONS_DIR),
+        "sessions_root": str(root),
         "projects": items,
     }

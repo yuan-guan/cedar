@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -16,7 +17,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from contextvars import ContextVar
 from typing import Any, Dict, Optional
+
+from backend.config import CUSTOM_TOOLS_ENABLED
+from backend.storage import atomic_text
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 CUSTOM_TOOLS_DIR = PROJECT_ROOT / "backend" / "custom_tools"
@@ -42,6 +47,15 @@ _TYPE_MAP = {
 }
 
 
+# 由内置 MCP 服务从请求元数据绑定，不能从模型提供的工具参数覆盖。
+approved_manifest = ContextVar("approved_manifest", default=None)
+
+
+def manifest_version(manifest: dict) -> str:
+    serialized = json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode()
+    return hashlib.sha256(serialized).hexdigest()
+
+
 def manifest_path(name: str) -> Path:
     return CUSTOM_TOOLS_DIR / f"{name}.json"
 
@@ -57,13 +71,14 @@ def load_manifest(name: str) -> dict | None:
 
 
 def list_custom_manifests() -> list[dict]:
-    if not CUSTOM_TOOLS_DIR.exists():
+    if not CUSTOM_TOOLS_ENABLED or not CUSTOM_TOOLS_DIR.exists():
         return []
     out = []
     for p in sorted(CUSTOM_TOOLS_DIR.glob("*.json")):
         try:
             m = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(m, dict) and m.get("name") and m.get("code"):
+            if (isinstance(m, dict) and m.get("name") == p.stem and _NAME_RE.fullmatch(p.stem)
+                    and p.stem not in RESERVED_TOOL_NAMES and m.get("code")):
                 out.append(m)
         except Exception:
             continue
@@ -151,6 +166,8 @@ def create_tool(
     timeout: float = 25.0,
 ) -> dict:
     """创建或更新一个自定义工具（保存定义文件；运行挂载由 MCP server 包装层负责）。"""
+    if not CUSTOM_TOOLS_ENABLED:
+        raise PermissionError("自定义工具未启用")
     schema, entry = validate_tool_spec(name, code, parameters)
     mp = manifest_path(name)
     if mp.exists() and not overwrite:
@@ -172,9 +189,7 @@ def create_tool(
         "timeout": t_val,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    tmp = mp.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, mp)
+    atomic_text(mp, json.dumps(manifest, ensure_ascii=False, indent=2))
     return manifest
 
 
@@ -188,23 +203,27 @@ def delete_custom_tool_file(name: str) -> bool:
 
 def execute_custom_tool(name: str, arguments: dict) -> str:
     """在隔离子进程中执行自定义工具，返回结果文本或 'Error: ...' 供模型自我修正。"""
+    if not CUSTOM_TOOLS_ENABLED or name not in custom_tool_names():
+        return "Error: 自定义工具未启用或未注册"
     manifest = load_manifest(name)
     if not manifest:
         return f"Error: 自定义工具 '{name}' 不存在或定义文件已丢失。"
 
     from backend.config import get_active_workspace
 
-    timeout = float(manifest.get("timeout", 25.0))
+    if os.getenv("CEDAR_MANAGED_MCP") == "1" and manifest_version(manifest) != approved_manifest.get():
+        return "Error: 工具版本与审批时不一致，请重新审批"
+    timeout = max(2.0, min(60.0, float(manifest.get("timeout", 25.0))))
     cwd = str(get_active_workspace().resolve())
     try:
         proc = subprocess.run(
-            [sys.executable, str(RUNNER_SCRIPT), str(manifest_path(name))],
-            input=json.dumps(arguments or {}, ensure_ascii=False),
+            [sys.executable, "-I", str(RUNNER_SCRIPT)],
+            input=json.dumps({"manifest": manifest, "arguments": arguments or {}}, ensure_ascii=False),
             capture_output=True,
             text=True,
             timeout=timeout,
             cwd=cwd,
-            env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT), "CEDAR_WORKSPACE": cwd},
+            env={"PATH": os.defpath, "LANG": "en_US.UTF-8"},
         )
     except subprocess.TimeoutExpired:
         return f"Error: 自定义工具 '{name}' 执行超时（>{timeout:.0f}s），已强制终止子进程。请检查是否有死循环，并用 create_tool(overwrite=True) 修正代码。"
@@ -270,7 +289,7 @@ def build_typed_wrapper(tool_name: str, parameters: dict, invoke_fn) -> tuple[An
         arg_lines.append(f"{pname}: {py_t}{default_part}")
         call_kwargs.append(pass_line)
 
-    args_sig = ", ".join(arg_lines)
+    args_sig = ("*, " + ", ".join(arg_lines)) if arg_lines else ""
     src = f"def _dyn_tool({args_sig}) -> Any:\n    _kw = {{}}\n" + "".join(call_kwargs) + "    return _invoke(_kw)\n"
     ns = {"Any": Any, "Optional": __import__("typing").Optional, "_invoke": invoke_fn}
     exec(compile(src, f"<custom_tool:{tool_name}>", "exec"), ns)

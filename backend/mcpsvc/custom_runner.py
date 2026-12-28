@@ -1,6 +1,6 @@
 """自定义工具隔离子进程运行器（由 MCP server 调用，每次执行一个独立进程）。
 
-stdin 接收 JSON 参数对象；真正结果以最后一行 stdout JSON {"ok": ...} 输出。
+stdin 接收已核对版本的工具定义和参数；真正结果以最后一行 stdout JSON {"ok": ...} 输出。
 自定义代码执行期间自身的 print 输出会被捕获到独立缓冲，不污染协议输出。
 """
 
@@ -12,21 +12,19 @@ import traceback
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from backend.config import ensure_within_workspace  # noqa: E402
 
 
 def main():
-    manifest_file = Path(sys.argv[1])
-    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    raw_args = sys.stdin.read() or "{}"
-    kwargs = json.loads(raw_args)
-    ws = Path(manifest.get("workspace_override") or __import__("os").environ.get("CEDAR_WORKSPACE") or Path.cwd()).resolve()
+    request = json.load(sys.stdin)
+    manifest = request["manifest"]
+    kwargs = request["arguments"]
+    ws = Path.cwd().resolve()
 
     def safe_path(rel: str | Path = ".") -> Path:
-        return ensure_within_workspace(ws / str(rel))
+        target = (ws / rel).resolve()
+        if not target.is_relative_to(ws):
+            raise ValueError("Access denied: path outside workspace")
+        return target
 
     namespace = {
         "__name__": "cedar_custom_tool",

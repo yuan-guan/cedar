@@ -1,5 +1,7 @@
 # Cedar
 
+[最新版本](https://github.com/yuan-guan/cedar/releases/latest) · [更新日志](CHANGELOG.md) · [开发与发布规范](AGENTS.md)
+
 **让 AI 在本地项目里找出依据，由你决定哪些修改写入文件。**
 
 Cedar 是一款面向开发者和文档维护者的开源 AI 工作台。选一个本地目录，用自然语言描述任务，就能在同一处查阅源码和文档、审阅修改、核对结果。
@@ -19,7 +21,7 @@ Cedar 采用**本地优先**的设计。默认用 Ollama 在本机运行对话�
 | 接手代码库 | “从登录接口跟到令牌校验，列出沿途的文件和函数。” | 按路径和行号回到源码 |
 | 整理散落的资料 | “从本月的会议记录中整理已决定和待确认的事项，写入决策记录，每条附上来源。” | 对照原文，审阅待写入的内容 |
 | 核对发布说明 | “检查当前 Git 差异，找出影响用户的改动，只更新 CHANGELOG 的未发布章节。” | 在「变更」里检查实际改动 |
-| 复用项目惯例 | “创建一个工具，检查每篇 Markdown 文档是否包含负责人和更新日期，列出缺项。” | 审阅生成的 Python 代码，之后可再次调用 |
+| 复用项目惯例（需开启自定义工具） | “创建一个工具，检查每篇 Markdown 文档是否包含负责人和更新日期，列出缺项。” | 创建和调用前审阅 Python 代码 |
 
 ## 快速开始
 
@@ -47,7 +49,7 @@ python3 -m venv .venv
 
 打开 [本地工作台](http://127.0.0.1:3200)，首次使用请注册本地账号。FastAPI 同时提供网页和 API，无需单独构建前端。
 
-上面的命令只监听本机。`./start.sh` 也能启动 Cedar，但它通过 [backend/main.py](backend/main.py) 监听 `0.0.0.0:3200`。同一实例的工作目录由各账号共享，请勿将服务直接暴露到公网。
+安装依赖后也可以用 `./start.sh` 启动。两种方式默认都只监听本机 `127.0.0.1:3200`。每个账号分别保存工作目录，但所有账号都能选择运行 Cedar 的系统用户可访问的目录。请仅在可信的本机环境使用。
 
 ### 3. 试一次只改一行的任务
 
@@ -81,18 +83,20 @@ echo "$demo"
 
 索引按项目保存，不解析 PDF 或 Word 文档。大量修改文件或切换向量模型后，请重建索引。核对刚改过的内容时，直接读取文件即可。
 
+**从旧版升级**时，原有会话文件和索引保留在原处，不会自动迁移。新版按账号和完整项目路径区分存储位置，使用 `index.npz`，不再读取旧的 pickle 索引。需要语义检索时，请在各项目的「索引」面板重建一次。已选工作目录被移动或删除后，请重新选择目录。
+
 ## 谁能修改文件
 
-对话中的权限选项位于输入框下方，浏览器会记住上次选择。
+对话中的权限选项位于输入框下方，浏览器按账号记住选择。切换权限只影响新任务。已经弹出的审批卡以你在卡片上的决定为准。
 
-- **始终询问（默认）**。读取、搜索和查看 Git 状态可直接执行。写入、替换、创建目录、移动、删除，以及创建和调用自定义工具，都会暂停等待审批。同一批操作可以只批准其中几项。
-- **帮我批准**。上述操作会自动执行，包括运行自定义 Python 工具。只在信任项目内容和工具代码时使用。
+- **始终询问（默认）**。读取、搜索和查看 Git 状态可直接执行。写入、替换、创建目录、移动和删除都会暂停等待审批。可以只批准一部分。只要有操作被拒绝，Cedar 就会在处理完这批操作后结束本轮。
+- **帮我批准**。自动执行内置文件变更。涉及自定义工具的批次仍需人工确认。
 
 有三处边界值得留意：
 
 - **审批范围**。审批由 Cedar 的对话流程执行。直接调用文件 API 或从其他客户端连接 MCP 时，不经过这套审批。
-- **删除与恢复**。内置 `delete_file` 只删除单个文件，删除前会把原文件备份到 `~/.cedar/trash/`。文件树的删除按钮直接调用 `/api/delete`，不会创建这份备份。重要项目请先提交改动或另做备份。
-- **自定义工具**。`create_tool` 会将 Python 工具保存到 [backend/custom_tools/](backend/custom_tools/)，注册后即可使用，重启后仍会加载。工具在独立子进程中运行，拥有运行 Cedar 的系统用户权限。工作目录和超时限制无法提供系统级隔离，批准前请检查代码和参数。
+- **删除与恢复**。文件树和内置 `delete_file` 都只删除单个普通文件，删除前先备份到 `~/.cedar/trash/`。备份失败时保留原文件。重要项目请另做备份。
+- **自定义工具默认关闭**。仅在信任代码时设置 `CEDAR_CUSTOM_TOOLS=true` 并重启。各账号共用 [backend/custom_tools/](backend/custom_tools/) 中的工具。对话中创建和调用都需审批，代码变化会使原批准失效。Python 子进程拥有运行 Cedar 的系统用户权限，无法提供系统级隔离。
 
 ## 模型与数据
 
@@ -105,7 +109,8 @@ echo "$demo"
 | `LLM_MODEL` | `qwen2.5-coder:14b` | 选择支持工具调用的对话模型 |
 | `EMBEDDING_MODEL` | `bge-m3` | 生成文档和查询向量 |
 | `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY` | 沿用对话服务的地址和密钥 | 可单独指定向量服务 |
-| `AGENT_WORKSPACE` | 项目下的 `workspace/` | 尚未选定有效工作目录时使用 |
+| `AGENT_WORKSPACE` | 项目下的 `workspace/` | 仅在账号从未选择工作目录时使用 |
+| `CEDAR_CUSTOM_TOOLS` | `false` | 是否允许创建和加载自定义 Python 工具 |
 | `CEDAR_HOME` | `~/.cedar` | 存放账号、工作区状态、会话、索引和删除备份 |
 
 **切换到远程服务前，请确认哪些数据可以发送。** 对话服务会收到消息和工具返回的文件内容。向量服务会收到建索引时的文本片段和检索时的查询。若只想把对话切到云端，请显式将 `EMBEDDING_BASE_URL` 和 `EMBEDDING_API_KEY` 保留为本地 Ollama 的配置。
@@ -124,11 +129,13 @@ echo "$demo"
 
 启动后可在 [API 文档](http://127.0.0.1:3200/docs) 查看接口和请求参数。通过 `POST /api/auth/register` 或 `POST /api/auth/login` 获取令牌，后续业务请求携带 `Authorization: Bearer <token>`。
 
-当对话返回 `need_approval: true` 时，沿用原来的 `session_id`，将 `action.workspace` 作为 `workspace` 传回。用 `action.writes` 中的 `tool_call_id` 逐项决定，例如 `{"decisions":{"call_1":true,"call_2":false}}`。也可传 `approve: true` 或 `deny: true` 处理整批操作。
+建议每个会话使用唯一的 `session_id`。工作区请求可携带 `X-Cedar-Workspace`，值为当前绝对路径经 `encodeURIComponent` 编码后的字符串。工作目录不匹配时服务返回 HTTP 409。
+
+当对话返回 `need_approval: true` 时，沿用原来的 `session_id`，将 `action.workspace` 和 `action.approval_id` 分别作为 `workspace` 和 `approval_id` 传回。用 `action.writes` 中的 `tool_call_id` 逐项决定，例如 `{"decisions":{"call_1":true,"call_2":false}}`。未列出的变更视为拒绝。也可传 `approve: true` 或 `deny: true` 处理整批操作。
 
 ### 接入其他 MCP 客户端
 
-对于支持 `cwd` 的 stdio 客户端，将下面两处 `/path/to/cedar` 替换为 Cedar 项目的绝对路径。启动目录用于加载 Python 模块，工具操作的目标目录由 Cedar 当前工作区决定。
+对于支持 `cwd` 的 stdio 客户端，将下面两处 `/path/to/cedar` 替换为 Cedar 项目的绝对路径。启动目录用于加载 Python 模块，独立 stdio 客户端每次调用时使用首个本地账号的当前工作目录。
 
 ```json
 {
@@ -143,3 +150,7 @@ echo "$demo"
 ```
 
 连接前请核对当前工作目录，并在客户端中配置工具调用权限。
+
+### 离线检查
+
+在根目录运行 `.venv/bin/python -m unittest discover -v`。测试使用临时工作目录和模拟模型，无需启动 Ollama。前端为静态资源，可用 `node --check frontend/js/app.js` 检查脚本语法。

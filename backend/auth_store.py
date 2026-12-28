@@ -9,7 +9,7 @@ import re
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -40,7 +40,7 @@ def _conn():
 
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(DB_PATH), timeout=15) as conn:
+    with closing(sqlite3.connect(str(DB_PATH), timeout=15)) as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
     with _conn() as conn:
         conn.execute(

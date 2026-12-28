@@ -1,18 +1,11 @@
-"""后端主进程内的知识库重建任务管理。
-
-- start_rebuild(workspace) 在后台线程里执行 build_index（带进度回调），
-  并把进度落盘到 .kb/<hash>/job.json；前端 /api/kb/progress 轮询该文件。
-- 同一工作区同时只允许一个构建任务（内存 _running 集合做护栏）。
-- MCP 子进程的 rebuild_knowledge 工具通过 HTTP 转发到 /api/kb/rebuild，
-  从而复用同一套后台异步构建与进度文件，避免在子进程里阻塞 Agent。
-
-只被后端主进程 import；MCP 子进程不会 import 本模块（避免把构建线程带进子进程）。
-"""
-
+"""同一账号、同一工作区同时只启动一个索引任务。"""
+from contextvars import copy_context
+from pathlib import Path
 import threading
 import time
 from typing import Dict, Tuple
 
+from backend.config import workspace_available
 from backend.kb_state import (
     DONE,
     ERROR,
@@ -37,7 +30,7 @@ def _run(workspace, key: str) -> None:
             job.update(partial)
             write_job(workspace, job)
 
-        n = kb_mod.build_index(progress_cb=cb)
+        n = kb_mod.build_index(progress_cb=cb, workspace=workspace)
         write_job(
             workspace,
             {
@@ -70,6 +63,9 @@ def start_rebuild(workspace) -> Tuple[Dict, bool]:
 
     返回 (任务状态 dict, 是否新启动)。若已有一个同工作区的任务在跑，则直接返回其状态。
     """
+    workspace = Path(workspace).absolute()
+    if not workspace_available(workspace):
+        raise ValueError("请先选择有效的工作目录")
     key = workspace_key(workspace)
     with _lock:
         if key in _running:
@@ -89,6 +85,6 @@ def start_rebuild(workspace) -> Tuple[Dict, bool]:
         }
         write_job(workspace, initial)
         _running.add(key)
-        t = threading.Thread(target=_run, args=(workspace, key), daemon=True)
+        t = threading.Thread(target=copy_context().run, args=(_run, workspace, key), daemon=True)
         t.start()
     return read_job(workspace), True

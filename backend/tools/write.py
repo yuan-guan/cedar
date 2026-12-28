@@ -1,8 +1,11 @@
-import os
-from pathlib import Path
+import shutil
+
+from backend.storage import atomic_writer
 from backend.config import get_active_workspace, ensure_within_workspace
+from backend.tools._mutation import workspace_mutation
 
 
+@workspace_mutation
 def write_file(path: str, content: str, append: bool = False) -> dict:
     """
     向工作目录内指定文件写入内容。
@@ -15,26 +18,22 @@ def write_file(path: str, content: str, append: bool = False) -> dict:
     Returns:
         包含写入结果信息的字典。
     """
-    target = ensure_within_workspace(get_active_workspace() / path)
+    ws = get_active_workspace()
+    target = ensure_within_workspace(ws / path)
     target.parent.mkdir(parents=True, exist_ok=True)
-
-    # 追加时补一个换行分隔：本地小模型经常不带前导 \n，直接追加会把两行粘在一起
-    if append and target.exists() and target.stat().st_size > 0:
-        try:
-            with target.open("rb") as f:
-                f.seek(-1, os.SEEK_END)
-                if f.read(1) != b"\n" and not content.startswith("\n"):
-                    content = "\n" + content
-        except OSError:
-            pass
-
-    mode = "a" if append else "w"
-    with target.open(mode, encoding="utf-8") as f:
-        f.write(content)
+    with atomic_writer(target) as stream:
+        if append and target.exists():
+            with target.open("rb") as src:
+                shutil.copyfileobj(src, stream)
+                if src.tell() and not content.startswith("\n"):
+                    src.seek(-1, 2)
+                    if src.read(1) != b"\n":
+                        content = "\n" + content
+        stream.write(content.encode("utf-8"))
 
     return {
         "status": "ok",
-        "path": str(target.relative_to(get_active_workspace())),
+        "path": str(target.relative_to(ws)),
         "bytes": len(content.encode("utf-8")),
         "mode": "append" if append else "overwrite",
     }

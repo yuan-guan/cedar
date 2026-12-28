@@ -6,7 +6,7 @@
 <title>Cedar</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23102421'/%3E%3Cpath d='M9 10h14M16 10v13M10 22h12' stroke='%2357D3C5' stroke-width='2.6' stroke-linecap='round'/%3E%3Ccircle cx='9' cy='10' r='2.4' fill='%23E9FFFB'/%3E%3Ccircle cx='23' cy='10' r='2.4' fill='%23E9FFFB'/%3E%3C/svg%3E">
 <script>try{document.documentElement.dataset.theme=localStorage.getItem('trace.theme')||'dark';}catch(e){document.documentElement.dataset.theme='dark';}</script>
-<link rel="stylesheet" href="css/style.css?v=cedar-32">
+<link rel="stylesheet" href="css/style.css?v=cedar-33">
 </head>
 <body class="fresh">
 
@@ -63,9 +63,9 @@
         <div class="mark"><svg viewBox="0 0 32 32"><path d="M8 10h16M16 10v13"/><circle cx="8" cy="10" r="2.5"/><circle cx="24" cy="10" r="2.5"/><circle cx="16" cy="23" r="2.5"/></svg></div>
         <div class="brand-text"><b>Cedar</b></div>
       </div>
-      <div class="as-badge"><span class="pulse-dot"></span><span>本地运行 · 沙箱边界 · MCP 工具</span></div>
+      <div class="as-badge"><span class="pulse-dot"></span><span>本地运行 · 文件审批 · MCP 工具</span></div>
       <h1>把目标交给 Cedar，<br><em>每一步都看得见。</em></h1>
-      <p class="as-lead">用自然语言驱动文件与检索工具，所有写入停在人工审批闸门。登录后进入你的专属工作台。</p>
+      <p class="as-lead">用自然语言驱动文件与检索工具，默认在文件变更前征求你的确认。登录后进入你的专属工作台。</p>
       <div class="as-demo">
         <div class="ad-top">
           <span class="dots-win"><i></i><i></i><i></i></span>
@@ -80,7 +80,7 @@
         </div>
       </div>
       <div class="as-foot">
-        <span><svg class="ic"><use href="#i-lock"/></svg>沙箱目录锁定</span>
+        <span><svg class="ic"><use href="#i-lock"/></svg>工作区路径检查</span>
         <span><svg class="ic"><use href="#i-user"/></svg>多账号会话隔离</span>
         <span><svg class="ic"><use href="#i-shield"/></svg>令牌鉴权保护</span>
       </div>
@@ -198,7 +198,7 @@
       </div>
 
       <div class="user-pop menu-pop" id="settings-pop" hidden>
-        <button class="pop-item has-val" id="ws-pick" type="button" title="切换沙箱工作目录">
+        <button class="pop-item has-val" id="ws-pick" type="button" title="切换工作目录">
           <svg class="ic"><use href="#i-folder"/></svg><span>工作目录</span>
           <span class="ws-val"><span class="path mono" id="ws-path">加载中…</span><span class="lock" id="ws-lock"></span></span>
         </button>
@@ -235,7 +235,7 @@
         <h1 id="sess-title">新会话</h1>
         <div class="sub-meta">
           <button class="chip id-chip mono" id="copy-sess" title="复制会话 ID">#<span id="sess-id">—</span><svg class="ic"><use href="#i-copy"/></svg></button>
-          <span class="chip on"><svg class="ic"><use href="#i-shield"/></svg>沙箱保护中</span>
+          <span class="chip on"><svg class="ic"><use href="#i-shield"/></svg>本地工作区</span>
           <span class="chip engine-chip"><svg class="ic"><use href="#i-git"/></svg>LangGraph · MCP</span>
         </div>
       </div>
@@ -262,7 +262,7 @@
       <div class="blank" id="blank">
         <div class="hero-status"><span class="pulse-dot"></span><span>本地运行环境已就绪</span><span class="dot-sep">·</span><span class="mono" id="blank-ws-short">工作区</span></div>
         <h2>把目标交给 Cedar，<br><em>每一步都看得见、控得住。</em></h2>
-        <p class="lead">通过标准 MCP 工具读取、检索和修改工作区文件。所有写入都会停在人工审批闸门，确认后才落盘。</p>
+        <p class="lead">通过标准 MCP 工具读取、检索和修改工作区文件。默认在变更前征求你的确认。</p>
         <span class="sr-only" id="blank-ws"></span>
 
         <div class="flow-rail" aria-label="Agent 执行流程">
@@ -319,7 +319,7 @@
               <div class="proj-pill-menu" id="proj-pill-menu" hidden></div>
             </div>
             <div class="perm-wrap" id="perm-wrap">
-              <button class="perm-pill" id="perm-pill" type="button" aria-haspopup="true" aria-expanded="false" title="沙箱权限：选择修改文件时是否询问">
+              <button class="perm-pill" id="perm-pill" type="button" aria-haspopup="true" aria-expanded="false" title="选择修改文件时是否询问">
                 <svg class="ic"><use href="#i-shield"/></svg><span id="perm-pill-label">始终询问</span><svg class="ic chev"><use href="#i-caretdown"/></svg>
               </button>
               <div class="perm-menu" id="perm-menu" hidden></div>
@@ -419,7 +419,7 @@
     <span class="it" id="bar-files">— 个文件</span>
     <span class="it" id="bar-index">索引未建立</span>
     <span class="sp"></span>
-    <span class="it hide-s">MCP stdio · 人工审批已启用</span>
+    <span class="it hide-s">MCP stdio · <span id="bar-perm">变更前询问</span></span>
     <span class="it hide-s">127.0.0.1:3200</span>
   </div>
 </div>
@@ -466,6 +466,6 @@
 
 <div class="toast-root" id="toast-root" aria-live="polite"></div>
 
-<script src="js/app.js?v=cedar-32"></script>
+<script src="js/app.js?v=cedar-33"></script>
 </body>
 </html>

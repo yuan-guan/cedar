@@ -2,7 +2,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 
-from backend.config import get_active_workspace, ensure_within_workspace
+from backend.config import get_active_workspace
 
 router = APIRouter()
 
@@ -12,7 +12,7 @@ def _build_tree(path, base_path=None):
     if base_path is None:
         base_path = path
 
-    if not path.exists():
+    if path.is_symlink() or not path.exists():
         return None
 
     rel_path = path.relative_to(base_path) if path != base_path else Path(".")
