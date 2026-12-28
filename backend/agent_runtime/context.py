@@ -18,7 +18,9 @@ class AgentState(TypedDict):
     verify_retries: int
     verify_decision: str
     workspace: str
-    declined: bool
+    stop_batch: bool
+    plan: list
+    retrying: bool
 
 
 class TaskConflict(ValueError):

@@ -24,6 +24,7 @@ class ChatRequest(BaseModel):
     # 审批恢复时前端传来的该批待确认变更所属工作区，用于拦截跨项目误执行
     workspace: Optional[str] = None
     approval_id: Optional[str] = None
+    retry_id: Optional[str] = None
 
 
 def _guard_workspace(req: ChatRequest) -> None:
@@ -50,20 +51,9 @@ async def api_chat(req: ChatRequest, request: Request):
             decisions=req.decisions,
             perm=req.perm,
             approval_id=req.approval_id,
+            retry_id=req.retry_id,
         )
-        if result.get("need_approval"):
-            return {
-                "ok": True,
-                "need_approval": True,
-                "action": result["action"],
-                "steps": result.get("steps", []),
-            }
-        return {
-            "ok": True,
-            "reply": result.get("reply", ""),
-            "incomplete": result.get("incomplete", False),
-            "steps": result.get("steps", []),
-        }
+        return {"ok": True, **result}
     except TaskConflict as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
@@ -92,6 +82,7 @@ async def api_chat_stream(req: ChatRequest, request: Request):
                 decisions=req.decisions,
                 perm=req.perm,
                 approval_id=req.approval_id,
+                retry_id=req.retry_id,
             ):
                 if await request.is_disconnected():
                     break

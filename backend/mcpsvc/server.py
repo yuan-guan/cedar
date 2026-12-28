@@ -15,6 +15,7 @@ from mcp.server.mcpserver import MCPServer
 
 from backend.tools.read import read_file
 from backend.tools.write import write_file
+from backend.tools.file_state import write_guard
 from backend.tools.list import list_directory
 from backend.tools.kb import search_knowledge
 from backend.config import CUSTOM_TOOLS_ENABLED, workspace_scope, get_active_workspace, workspace_available
@@ -38,10 +39,12 @@ class WorkspaceServer(MCPServer):
             if not workspace_available(ws):
                 raise ValueError("任务工作区不可用")
             token = approved_manifest.set(meta.get("cedar_manifest"))
+            guard_token = write_guard.set(meta.get("cedar_write_guard"))
             try:
                 with workspace_scope(ws, meta["cedar_account"]):
                     return await super().call_tool(name, arguments, context)
             finally:
+                write_guard.reset(guard_token)
                 approved_manifest.reset(token)
         with workspace_scope() as ws:
             if not workspace_available(ws):

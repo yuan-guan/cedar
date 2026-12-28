@@ -166,3 +166,37 @@ test('入口模块能在未登录时完成初始化', async (t) => {
   assert.equal(gate.hidden, false);
   gate.hidden = true;  // 避免延迟聚焦访问已清理的测试元素
 });
+
+test('计划展示状态及核验依据，转义来自工具和模型的内容', async () => {
+  const { planItemHtml } = await import('../frontend/js/plan.js');
+  const html = planItemHtml({ tool: 'write_file', target: '<x>', status: 'pending_verification',
+    condition: '核对内容', decision: 'approved', attempts: 2, evidence: '<img src=x>' });
+  assert.match(html, /待核验/);
+  assert.match(html, /已批准/);
+  assert.match(html, /执行 2 次/);
+  assert.match(html, /&lt;img src=x&gt;/);
+  assert.doesNotMatch(html, /<x>|<img/);
+});
+
+test('恢复会话后，仅在对应工作区就绪时显示可重试提示', async () => {
+  const { planItemHtml, retryRequest } = await import('../frontend/js/plan.js');
+  const item = { tool: 'write_file', target: 'a', status: 'failed', retryable: true, condition: '核对内容' };
+  const session = { id: 's', projectPath: '/A', msgs: [{ retryId: 'snapshot', plan: { items: [item] } }] };
+  const render = (ws) => planItemHtml(item, !!retryRequest(session.msgs[0], session, ws));
+  assert.doesNotMatch(render(null), /可重试/);
+  assert.match(render('/A'), /可重试/);
+  assert.doesNotMatch(render('/B'), /可重试/);
+});
+
+test('仅最新会话结果允许重试，客户端不回传工具参数', async () => {
+  const { retryRequest } = await import('../frontend/js/plan.js');
+  const message = { retryId: 'snapshot', plan: { items: [{ retryable: true, content: '原文' }] } };
+  const session = { id: 's', projectPath: '/A', msgs: [message] };
+  assert.deepEqual(retryRequest(message, session, '/A'), { session_id: 's', workspace: '/A', retry_id: 'snapshot' });
+  assert.equal(retryRequest(message, session, '/B'), null);
+  session.msgs.push({ role: 'u' });
+  assert.equal(retryRequest(message, session, '/A'), null);
+  session.msgs.pop();
+  message.plan.items[0].retryable = false;
+  assert.equal(retryRequest(message, session, '/A'), null);
+});

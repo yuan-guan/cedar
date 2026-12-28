@@ -1,5 +1,6 @@
 from backend.storage import atomic_text
-from backend.config import get_active_workspace, ensure_within_workspace
+from backend.config import get_active_workspace
+from backend.tools.file_state import checked_write_target
 from backend.tools._mutation import workspace_mutation
 
 
@@ -13,7 +14,7 @@ def replace_in_file(path: str, old_text: str, new_text: str, replace_all: bool =
         raise ValueError("old_text 不能为空（若需整文件写入请使用 write_file）")
 
     ws = get_active_workspace().resolve()
-    target = ensure_within_workspace(ws / path)
+    target = checked_write_target(path)
     if not target.exists():
         raise FileNotFoundError(f"文件不存在: {path}")
     if not target.is_file():

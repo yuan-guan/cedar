@@ -2334,3 +2334,19 @@ body.home-mode .perm-wrap { margin-right: auto; }
 .git-nogit p { font-size: 11.5px; line-height: 1.65; color: var(--ink-2); margin: 0 0 8px; }
 .git-nogit p.gn-sub { color: var(--ink-3); font-size: 11px; }
 .git-nogit .btn { margin-top: 4px; }
+
+/* 每条回复保留当时的任务计划，重试入口只出现在最新结果中。 */
+.task-plan {
+  width: 100%; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg); color: var(--ink-2); font-size: 12px;
+}
+.task-plan summary { cursor: pointer; padding: 10px 14px; font-weight: 600; }
+.task-plan ol { margin: 0; padding: 0 14px 0 32px; }
+.task-plan li { padding: 9px 0; border-top: 1px solid var(--border); }
+.task-plan li div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.task-plan strong { color: var(--ink-1); overflow-wrap: anywhere; }
+.task-plan p { margin: 4px 0 0; line-height: 1.5; color: var(--ink-3); overflow-wrap: anywhere; }
+.task-plan .btn { margin: 2px 14px 12px; }
+.plan-status { flex: none; color: var(--write); }
+.plan-status.succeeded { color: var(--ok); }
+.plan-status.failed { color: var(--bad); }

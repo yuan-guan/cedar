@@ -77,13 +77,15 @@ class MCPToolClient:
         finally:
             self._connected = False
 
-    async def call_tool(self, name: str, arguments: dict, *, version=None) -> str:
+    async def call_tool(self, name: str, arguments: dict, *, version=None, guard=None) -> str:
         if name == "rebuild_knowledge":
             _, started = await asyncio.to_thread(start_rebuild, get_active_workspace())
             return "已启动后台索引重建" if started else "已有重建任务正在进行"
         if not self.session:
             raise RuntimeError("MCP 客户端尚未连接")
         meta = {"cedar_workspace": str(get_active_workspace()), "cedar_account": account_id()}
+        if guard is not None:
+            meta["cedar_write_guard"] = guard
         if version:
             meta["cedar_manifest"] = version
         try:
@@ -122,6 +124,8 @@ class MCPToolClient:
                 pass
             self._task = None
         self._connected = False
+        self.session = None
+        self.openai_tools = []
 
 
 def _to_openai(tool) -> dict:

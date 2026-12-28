@@ -6,9 +6,10 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 
 from backend.config import CEDAR_HOME
-from .approval import approval_node
+from .approval import approval_node, retry_node
 from .execution import call_tools
 from .model import call_model
+from .planning import plan_batch
 from .context import AgentState, MAX_ITERATIONS
 from .tool_calls import needs_approval_for
 from .verification import finalize_node, route_after_verify, verify_node
@@ -34,18 +35,23 @@ def route_tools(state: AgentState):
 def _build_graph(checkpointer):
     builder = StateGraph(AgentState)
     builder.add_node("call_model", call_model)
+    builder.add_node("plan", plan_batch)
     builder.add_node("tools", call_tools)
     builder.add_node("approval", approval_node)
     builder.add_node("verify", verify_node)
     builder.add_node("finalize", finalize_node)
-    builder.add_edge(START, "call_model")
+    builder.add_node("retry", retry_node)
+    builder.add_conditional_edges(START, lambda s: "retry" if s.get("retrying") else "call_model",
+                                  ["call_model", "retry"])
+    builder.add_edge("retry", END)
+    builder.add_edge("call_model", "plan")
     builder.add_conditional_edges(
-        "call_model",
+        "plan",
         route_tools,
         {"tools": "tools", "approval": "approval", "verify": "verify", "finalize": "finalize"},
     )
     builder.add_edge("tools", "call_model")
-    builder.add_conditional_edges("approval", lambda state: END if state.get("declined") else "call_model", ["call_model", END])
+    builder.add_conditional_edges("approval", lambda state: END if state.get("stop_batch") else "call_model", ["call_model", END])
     builder.add_conditional_edges(
         "verify",
         route_after_verify,

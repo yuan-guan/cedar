@@ -98,6 +98,14 @@ echo "$demo"
 - **删除与恢复**。文件树和内置 `delete_file` 都只删除单个普通文件，删除前先备份到 `~/.cedar/trash/`。备份失败时保留原文件。重要项目请另做备份。
 - **自定义工具默认关闭**。仅在信任代码时设置 `CEDAR_CUSTOM_TOOLS=true` 并重启。各账号共用 [backend/custom_tools/](backend/custom_tools/) 中的工具。对话中创建和调用都需审批，代码变化会使原批准失效。Python 子进程拥有运行 Cedar 的系统用户权限，无法提供系统级隔离。
 
+## 查看任务进度与重试
+
+展开回复下方的「任务进度」，可以逐项查看操作对象、完成条件、审批决定和核验结果。计划随模型提出的工具调用逐轮补充，和审批断点一起保存在本机会话中。
+
+写入、追加和替换会回读文件并核对完整内容。移动会检查原路径和目标，删除会核对原路径和备份内容。若工具超时且磁盘状态不足以确认结果，Cedar 会标为「待核验」，请先检查文件。
+
+只有已批准、明确失败且文件内容未变的写入和替换操作可以点击「重试失败项」，每项最多重试两次。重试沿用原参数，跳过已成功或被拒绝的操作。若文件在此期间发生变化，Cedar 会停止该项写入。发起新任务后，原任务的重试入口失效。
+
 ## 模型与数据
 
 默认设置见 [.env.example](.env.example)。修改 `.env` 后重启服务。
@@ -130,6 +138,7 @@ echo "$demo"
 后端从 [chat.py](backend/api/chat.py) 调用 [agent.py](backend/agent.py) 的 `run_agent_graph` 和 `stream_agent_graph`。两个入口共用同一会话和审批断点。[graph.py](backend/agent_runtime/graph.py) 负责图路由、编译和 SQLite 连接，[context.py](backend/agent_runtime/context.py) 区分可持久化的图状态与单次请求的事件队列。
 
 - [model.py](backend/agent_runtime/model.py) 调用模型，由 [responses.py](backend/agent_runtime/responses.py) 处理文本工具调用、分片标签和最终回复。
+- [planning.py](backend/agent_runtime/planning.py) 在执行前记录每批工具调用，[outcomes.py](backend/agent_runtime/outcomes.py) 核对文件结果和重试资格。受管 MCP 在工作区写锁内再次检查重试前的文件状态。
 - [approval.py](backend/agent_runtime/approval.py) 生成审批卡、校验恢复请求，收到决定后执行获准变更。同批只读调用复用 [execution.py](backend/agent_runtime/execution.py)。两个模块都通过 [mcp_client.py](backend/agent_runtime/mcp_client.py) 调用工具。
 - [verification.py](backend/agent_runtime/verification.py) 根据工具结果检查完成情况。它和执行节点共用 [tool_calls.py](backend/agent_runtime/tool_calls.py) 的参数解析与失败判定。节点不反向导入对话入口。
 
@@ -140,6 +149,7 @@ echo "$demo"
 | [api.js](frontend/js/api.js) | 设置鉴权、工作区请求头，解析 SSE 分片并丢弃旧账号或旧项目的响应 |
 | [sessions.js](frontend/js/sessions.js) | 管理会话和导航状态，按账号保存并按项目同步 |
 | [approval.js](frontend/js/approval.js) | 渲染审批卡，组装逐项决定，按工具调用 ID 更新状态或回滚 |
+| [plan.js](frontend/js/plan.js) | 展示任务计划、逐项证据和重试入口 |
 | [preview.js](frontend/js/preview.js) | 读取文件并高亮预览，忽略已过期的读取结果 |
 | [kb.js](frontend/js/kb.js) | 发起重建，串行轮询进度，切换工作区时停止旧轮询 |
 
@@ -150,6 +160,10 @@ echo "$demo"
 建议每个会话使用唯一的 `session_id`。工作区请求可携带 `X-Cedar-Workspace`，值为当前绝对路径经 `encodeURIComponent` 编码后的字符串。工作目录不匹配时服务返回 HTTP 409。
 
 当对话返回 `need_approval: true` 时，沿用原来的 `session_id`，将 `action.workspace` 和 `action.approval_id` 分别作为 `workspace` 和 `approval_id` 传回。用 `action.writes` 中的 `tool_call_id` 逐项决定，例如 `{"decisions":{"call_1":true,"call_2":false}}`。未列出的变更视为拒绝。也可传 `approve: true` 或 `deny: true` 处理整批操作。
+
+普通响应与 SSE 的 `done` 事件都包含 `plan.goal` 和 `plan.items`。每项记录 `tool_call_id`、`tool`、`target`、`condition`、`decision`、`status`、`attempts`、`evidence` 和 `retryable`。最终结果保留 `incomplete`，用户主动拒绝的操作单独计数。
+
+若最终结果有 `retry_id`，可向任一对话接口提交原 `session_id`、`workspace` 和该 `retry_id`，重试当前检查点中符合条件的操作。重试请求与消息、审批决定互斥。每次以最新结果为准，过期请求会收到 HTTP 409 或 SSE 的 `error` 事件。
 
 ### 接入其他 MCP 客户端
 

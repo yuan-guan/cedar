@@ -1,7 +1,8 @@
 import shutil
 
 from backend.storage import atomic_writer
-from backend.config import get_active_workspace, ensure_within_workspace
+from backend.config import get_active_workspace
+from backend.tools.file_state import checked_write_target
 from backend.tools._mutation import workspace_mutation
 
 
@@ -19,7 +20,7 @@ def write_file(path: str, content: str, append: bool = False) -> dict:
         包含写入结果信息的字典。
     """
     ws = get_active_workspace()
-    target = ensure_within_workspace(ws / path)
+    target = checked_write_target(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with atomic_writer(target) as stream:
         if append and target.exists():

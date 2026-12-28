@@ -5,6 +5,7 @@
    ========================================================================== */
 import { $, $$, uid, hhmmss, relTime, esc, icon, el, baseName, copyText, toast } from './ui.js';
 import { createApi } from './api.js';
+import { planCard, retryRequest } from './plan.js';
 import { createSessions, createState } from './sessions.js';
 import { approvalCard, approvalMetaText, approvalPreviewHtml, beginDecision } from './approval.js';
 import { createPreview } from './preview.js';
@@ -615,6 +616,11 @@ function buildMsgEl(m, doAll) {
     wrap.appendChild(b);
   }
 
+  if (!isU && m.plan?.items?.length && !m.approval?.done) {
+    const retry = retryRequest(m, cur(), S.ws) ? () => retryFailed(m) : null;
+    wrap.appendChild(planCard(m.plan, retry));
+  }
+
   if (useTl && m.incomplete) {
     const inc = el('div', 'tl-incomplete', `${icon('warn')}<span>任务未完全完成 · 请以实际工具轨迹和文件状态为准</span>`);
     wrap.appendChild(inc);
@@ -862,6 +868,8 @@ async function runStreamTurn(body, session) {
     m.thinkCollapsed = true;
     m.traceClosed = true;
 
+    m.plan = doneEv.plan;
+    m.retryId = doneEv.retry_id;
     const execSteps = Array.isArray(doneEv.steps)
       ? doneEv.steps.map((st) => ({
           tcId: st.tcId, tool: st.tool || 'tool', desc: st.desc || '',
@@ -979,6 +987,22 @@ async function send(text) {
     setBusy(false);
     renderStream();
     refreshFiles();
+    refreshGitStatus();
+  }
+}
+
+async function retryFailed(m) {
+  if (S.busy) return;
+  const session = cur();
+  const body = retryRequest(m, session, S.ws);
+  if (!body) return;
+  try {
+    await runStreamTurn(body, session);
+  } catch (error) {
+    toast(error.message, 'err');
+  } finally {
+    await refreshFiles();
+    if (S.sel) preview(S.sel);
     refreshGitStatus();
   }
 }
@@ -1339,6 +1363,8 @@ function renderWs() {
     S.store.sessions.forEach((s) => { if (!s.projectPath) { s.projectPath = S.ws; changed = true; } });
     if (changed) saveStore();
   }
+  // 首次加载会话时工作区尚未就绪，目录切换后也要重新判断重试资格。
+  if (cur().msgs.at(-1)?.retryId) renderStream();
   renderSessions();
   renderChanges();
   refreshGitStatus();

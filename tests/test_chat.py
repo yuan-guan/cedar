@@ -127,3 +127,32 @@ class ChatContract(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_and_replayed_decisions_after_restart(self):
         await self.compare({"decisions": {"one": True, "two": False}}, [("one", "ok")], reopen=True)
+
+    async def test_retry_between_http_and_sse_uses_only_saved_parameters(self):
+        start = await self.submit(False, message="修改两个文件")
+        self.assertEqual(start["plan"]["goal"], "修改两个文件")
+        self.assertTrue(all(i["status"] == "awaiting_approval" for i in start["plan"]["items"]))
+        real = agent.MCP_CLIENT.call_tool
+
+        async def fail_second(name, args):
+            if args["path"] == "另一份.txt":
+                return "Error: 模拟写入失败"
+            return await real(name, args)
+
+        with patch.object(agent.MCP_CLIENT, "call_tool", fail_second):
+            failed = await self.submit(True, session_id="/api/chat", approve=True,
+                                       approval_id=start["action"]["approval_id"])
+        self.assertTrue(failed["incomplete"])
+        self.assertEqual([i["retryable"] for i in failed["plan"]["items"]], [False, True])
+        self.assertNotIn("_retry", json.dumps(failed))
+        await agent.close_agent()
+        retry = {"retry_id": failed["retry_id"], "workspace": str(self.a)}
+        await self.submit(False, conflict=True, message="换个文件", **retry)
+        await self.submit(True, conflict=True, **retry)  # 另一个会话
+        done = await self.submit(False, **retry)
+        self.assertFalse(done["incomplete"])
+        self.assertEqual([s["tcId"] for s in done["steps"]], ["two"])
+        self.assertEqual([i["attempts"] for i in done["plan"]["items"]], [1, 2])
+        self.assertEqual((self.a / "日志.txt").read_text(), "新增")
+        self.assertEqual((self.a / "另一份.txt").read_text(), "第二项")
+        await self.submit(True, session_id="/api/chat", conflict=True, **retry)

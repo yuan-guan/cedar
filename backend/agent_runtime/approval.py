@@ -13,9 +13,11 @@ from backend.tools.read import read_file as _local_read_file
 from .context import AgentState, TaskConflict, ctx_from_config, emit, emit_note
 from .execution import run_one_tool
 from .mcp_client import MCP_CLIENT
+from .outcomes import MAX_WRITE_RETRIES, execute_change
+from .planning import current_plan, record_tool, summarize
 from .tool_calls import (
     APPROVAL_TOOLS, MUTATING_TOOLS, custom_names, needs_approval_for,
-    is_tool_error_result, parse_args, tool_desc,
+    parse_args, tool_desc,
 )
 
 _ACTION_VERB = {
@@ -93,22 +95,27 @@ def _approval_item(tc: dict) -> dict:
     return item
 
 
-async def _exec_approved_one(tc: dict, ctx: Optional[dict], note_prefix: str) -> dict:
+async def _exec_approved_one(tc: dict, ctx: Optional[dict], note_prefix: str, item: dict) -> dict:
     """执行单条已获放行（人工批准或自动批准）的变更工具并推送轨迹。"""
     name = tc["function"]["name"]
     args = parse_args(tc)
     verb = _ACTION_VERB.get(name, "执行自定义工具" if name in custom_names() else "变更")
     desc = tool_desc(args)
     emit(ctx, {"type": "tool_start", "id": tc["id"], "tool": name, "desc": desc})
-    try:
-        if name in APPROVAL_TOOLS:
-            result = await MCP_CLIENT.call_tool(name, args)
-        else:
-            version = ctx["approved_versions"][tc["id"]]
-            result = await MCP_CLIENT.call_tool(name, args, version=version)
-    except Exception as e:
-        result = f"Error executing {name}: {e}"
-    ok = not is_tool_error_result(result)
+    if name in MUTATING_TOOLS:
+        result = await execute_change(tc, item, args)
+    else:
+        try:
+            if name == "create_tool":
+                result = await MCP_CLIENT.call_tool(name, args)
+            else:
+                version = ctx["approved_versions"][tc["id"]]
+                result = await MCP_CLIENT.call_tool(name, args, version=version)
+        except Exception as e:
+            result = f"Error executing {name}: {e}"
+        record_tool(item, result)
+    ok = item["status"] == "succeeded"
+    label = {"succeeded": "成功", "failed": "失败", "pending_verification": "待核验"}[item["status"]]
     st = {"tool": name, "desc": desc, "state": "ok" if ok else "err", "time": time.strftime("%H:%M:%S"), "tcId": tc["id"]}
     if name == "create_tool" and ok:
         await MCP_CLIENT.refresh_tools()
@@ -117,7 +124,7 @@ async def _exec_approved_one(tc: dict, ctx: Optional[dict], note_prefix: str) ->
     if ctx is not None:
         ctx["steps"].append(st)
     emit(ctx, {"type": "tool_end", "id": tc["id"], "tool": name, "state": st["state"], "desc": desc})
-    emit_note(ctx, f"{note_prefix}，{verb}{'成功' if ok else '失败'} {desc}" + ("。" if ok else f"：{result[:110]}"))
+    emit_note(ctx, f"{note_prefix}，{verb}{label} {desc}" + ("。" if ok else f"：{result[:110]}"))
     return {"role": "tool", "tool_call_id": tc["id"], "content": result}
 
 
@@ -125,48 +132,75 @@ async def approval_node(state: AgentState, config: RunnableConfig):
     """只有首次进入节点前持久化的策略能触发自动批准。恢复时先读取用户决定。"""
     ctx = ctx_from_config(config)
     calls = state["messages"][-1]["tool_calls"]
-    writes = [tc for tc in calls if needs_approval_for(tc["function"]["name"])]
-    write_ids = {tc["id"] for tc in writes}
+    plan = current_plan(state)
+    batch = plan[-len(calls):]
     if len({tc["id"] for tc in calls}) != len(calls):
         raise ValueError("同批工具调用 ID 重复，已停止执行")
 
-    # 混合批次中只要有自定义代码，整批都进入人工审批。
-    auto = state.get("perm") == "auto" and all(
-        tc["function"]["name"] in MUTATING_TOOLS for tc in writes
-    )
+    # 仅恢复的首批使用已校验的原卡。不能因工具清单变化而把人工审批改成自动批准。
+    pending = ctx.pop("pending_approval", None) if ctx else None
     decision = {"action": "approve"}
-    if not auto:
-        emit(ctx, {"type": "status", "label": f"等待变更审批（{len(writes)} 项）"})
-        decision = interrupt({
-            "type": "approval", "writes": [_approval_item(tc) for tc in writes],
-            "workspace": str(get_active_workspace()),
-        }) or {}
+    if pending is not None:
+        write_ids = {item["tool_call_id"] for item in pending["writes"]}
+        auto = False
+    else:
+        writes = [tc for tc, item in zip(calls, batch, strict=True)
+                  if item["status"] != "skipped" and needs_approval_for(tc["function"]["name"])]
+        write_ids = {tc["id"] for tc in writes}
+        auto = state.get("perm") == "auto" and all(
+            tc["function"]["name"] in MUTATING_TOOLS for tc in writes
+        )
+        if writes and not auto:
+            pending = {
+                "type": "approval", "writes": [_approval_item(tc) for tc in writes],
+                "workspace": str(get_active_workspace()),
+            }
+    if pending is not None:
+        emit(ctx, {"type": "status", "label": f"等待变更审批（{len(write_ids)} 项）"})
+        decision = interrupt(pending) or {}
 
     # LangGraph 恢复会重跑节点，所有有副作用的调用必须位于 interrupt 之后。
     results = []
-    declined = succeeded = failed = 0
-    for tc in calls:
+    for tc, item in zip(calls, batch, strict=True):
+        if item["status"] == "skipped":
+            results.append({"role": "tool", "tool_call_id": tc["id"], "content": item["evidence"]})
+            continue
         if tc["id"] not in write_ids:
-            results.append(await run_one_tool(tc, ctx))
+            result = await run_one_tool(tc, ctx)
+            record_tool(item, result["content"])
+            results.append(result)
             continue
         allowed = decision.get("action") == "approve" or (
             decision.get("action") == "partial" and
             decision.get("decisions", {}).get(tc["id"]) is True
         )
         if allowed:
-            result = await _exec_approved_one(tc, ctx, "自动批准执行" if auto else "审批通过")
-            if is_tool_error_result(result["content"]):
-                failed += 1
-            else:
-                succeeded += 1
+            item["decision"] = "auto" if auto else "approved"
+            result = await _exec_approved_one(tc, ctx, "自动批准执行" if auto else "审批通过", item)
         else:
-            declined += 1
+            item.update(decision="denied", status="denied", evidence="用户拒绝，未调用工具")
             result = {"role": "tool", "tool_call_id": tc["id"], "content": "Error: user denied this operation."}
         results.append(result)
-    if declined:
-        # 拒绝是本轮终止条件，不能让模型或完成度检查重新发起被拒绝的操作。
-        summary = f"本批变更已结束。成功 {succeeded} 项，失败 {failed} 项，按你的决定跳过 {declined} 项。"
-        results.append({"role": "assistant", "content": summary})
-        if ctx is not None:
-            ctx["incomplete"] = bool(failed)
-    return {"messages": results, "verify_retries": 0, "declined": bool(declined)}
+
+    # 有未完成或拒绝的变更时直接结束，避免模型重放整个批次。
+    stop = any(i["decision"] != "not_required" and i["status"] != "succeeded" for i in batch)
+    if stop:
+        results.append({"role": "assistant", "content": summarize(plan)})
+    return {"messages": results, "plan": plan, "verify_retries": 0, "stop_batch": stop}
+
+
+async def retry_node(state: AgentState, config: RunnableConfig):
+    """只读取当前检查点中的原始参数。整批不回到模型，也不重放审批。"""
+    ctx = ctx_from_config(config)
+    plan = current_plan(state)
+    for item in plan:
+        if not item.get("retryable"):
+            continue
+        if (item["status"] != "failed" or item["decision"] not in ("approved", "auto")
+                or item["tool"] not in ("write_file", "replace_in_file")
+                or item["attempts"] > MAX_WRITE_RETRIES):
+            raise TaskConflict("该操作不允许重试")
+        await _exec_approved_one(item["_retry"]["call"], ctx, "重试已批准的变更", item)
+    reply = summarize(plan)
+    emit(ctx, {"type": "answer", "text": reply})
+    return {"messages": [{"role": "assistant", "content": reply}], "plan": plan, "retrying": False}

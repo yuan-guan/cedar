@@ -70,7 +70,10 @@ async def finalize_node(state: AgentState, config: RunnableConfig = None):
             ),
         }
     )
-    return {"messages": results}
+    plan = [dict(i) for i in state.get("plan") or []]
+    for item in plan[-len(last["tool_calls"]):]:
+        item.update(status="failed", evidence="已达到轮次上限，未执行", decision="not_executed")
+    return {"messages": results, "plan": plan}
 
 
 def _turn_audit(messages: list) -> dict:

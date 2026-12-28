@@ -9,6 +9,7 @@ from langchain_core.runnables import RunnableConfig
 from backend.tools.custom_factory import BUILTIN_TOOL_NAMES
 from .context import AgentState, ctx_from_config, emit, emit_note
 from .mcp_client import MCP_CLIENT
+from .planning import current_plan, record_tool
 from .tool_calls import (
     MUTATING_TOOLS, known_tool_names, needs_approval_for, is_tool_error_result, parse_args, tool_desc,
 )
@@ -72,4 +73,7 @@ async def call_tools(state: AgentState, config: RunnableConfig):
             )
             continue
         results.append(await run_one_tool(tc, ctx))
-    return {"messages": results, "verify_retries": 0}
+    plan = current_plan(state)
+    for item, result in zip(plan[-len(results):], results):
+        record_tool(item, result["content"])
+    return {"messages": results, "plan": plan, "verify_retries": 0}
