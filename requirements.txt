@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+pydantic
+openai
+python-dotenv
+mcp
+numpy
+langgraph
+langgraph-checkpoint-sqlite
+aiosqlite
+langchain-core

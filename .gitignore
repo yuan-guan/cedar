@@ -1,0 +1,26 @@
+# 虚拟环境
+.venv/
+venv/
+
+# 本地配置（含 API Key）
+.env
+.env.*
+!.env.example
+
+# 本地工作区与运行时生成的自定义工具
+/workspace/
+/backend/custom_tools/*.json
+
+# 运行时状态已统一存放于用户家目录 ~/.cedar（以下仅为旧版本遗留路径的兜底忽略）
+.workspace_state
+.kb/
+.checkpoints.sqlite*
+.auth.sqlite*
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 系统文件
+.DS_Store
