@@ -24,3 +24,6 @@ __pycache__/
 
 # 系统文件
 .DS_Store
+
+# 开发计划
+PLAN.md

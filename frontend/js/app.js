@@ -3,101 +3,28 @@
    接口契约保持兼容：/api/chat /api/workspace* /api/files /api/read /api/delete /api/kb/*
    默认写入须经过人工审批；审批续跑复用 /api/chat（decisions / approve / deny）
    ========================================================================== */
-'use strict';
+import { $, $$, uid, hhmmss, relTime, esc, icon, el, baseName, copyText, toast } from './ui.js';
+import { createApi } from './api.js';
+import { createSessions, createState } from './sessions.js';
+import { approvalCard, approvalMetaText, approvalPreviewHtml, beginDecision } from './approval.js';
+import { createPreview } from './preview.js';
+import { createKnowledgeBase } from './kb.js';
 
-const $ = (s) => document.querySelector(s);
-const $$ = (s) => Array.from(document.querySelectorAll(s));
-const LS_KEY = 'trail.store.v1';
 const inputEl = $('#chat-input');
 const appEl = $('#app');
-
-/* ── 小工具 ─────────────────────────────────────────────────────────── */
-
-const uid = () =>
-  (crypto.randomUUID ? crypto.randomUUID() : 'sid-' + Date.now() + '-' + Math.random().toString(16).slice(2));
-
-const hhmmss = (d = new Date()) =>
-  [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
-
-function relTime(ts) {
-  if (!ts) return '';
-  const diff = Math.max(0, Date.now() - ts);
-  if (diff < 60e3) return '刚刚';
-  if (diff < 3600e3) return `${Math.floor(diff / 60e3)} 分钟前`;
-  const d = new Date(ts);
-  const today = new Date();
-  if (d.toDateString() === today.toDateString()) return hhmmss(d).slice(0, 5);
-  return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
-}
-
-const esc = (s) =>
-  String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-
-const icon = (id, style = '') => `<svg class="ic"${style ? ` style="${style}"` : ''}><use href="#i-${id}"/></svg>`;
-
-function el(tag, cls, html) {
-  const n = document.createElement(tag);
-  if (cls) n.className = cls;
-  if (html != null) n.innerHTML = html;
-  return n;
-}
-
-const baseName = (p) => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
-
-async function copyText(text) {
-  if (!text) return false;
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch (e) { /* 走降级复制 */ }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.cssText = 'position:fixed;opacity:0;left:-9999px';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch (e) { return false; }
-}
-
+const blankEl = document.getElementById('blank');
+const composerEl = document.querySelector('.stage .composer');
 let authToken = localStorage.getItem('trace.authToken') || '';
 let lastExpiryAt = 0;
 
-async function req(path, body, method) {
-  const opt = { method: method || (body === undefined ? 'GET' : 'POST'), headers: {} };
-  if (body !== undefined) {
-    opt.headers['Content-Type'] = 'application/json';
-    opt.body = JSON.stringify(body);
-  }
-  const isAuthCall = path.startsWith('/api/auth/');
-  if (authToken && path.startsWith('/api/') && path !== '/api/auth/login' && path !== '/api/auth/register') {
-    opt.headers['Authorization'] = 'Bearer ' + authToken;
-  }
-  const requestWs = S.ws;
-  const requestUser = S.user;
-  if (S.ws && !isAuthCall && !path.startsWith('/api/workspace') && !path.startsWith('/api/sessions/')) {
-    opt.headers['X-Cedar-Workspace'] = encodeURIComponent(S.ws);
-  }
-  const r = await fetch(path, opt);
-  let data = null;
-  try { data = await r.json(); } catch (e) { /* 非 JSON 响应 */ }
-  if (!isAuthCall && (requestUser !== S.user || (opt.headers['X-Cedar-Workspace'] && requestWs !== S.ws))) {
-    throw new Error('账号或工作目录已切换，已丢弃旧响应');
-  }
-  if (!r.ok) {
-    if (r.status === 401 && !isAuthCall) handleAuthExpired();
-    const msg = (data && (data.detail || data.message)) || `HTTP ${r.status}`;
-    const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
-    err.status = r.status;
-    err.payload = data;
-    throw err;
-  }
-  return data || {};
-}
+const S = createState();
+const { req, streamChat } = createApi(S, () => authToken, handleAuthExpired);
+const {
+  userKey, loadNav, saveNav, registerProject, loadStore, saveStore,
+  newSession, cur, scheduleCedarDiskSync, cancelDiskSync,
+} = createSessions(S, req);
+const { clearPreview, preview } = createPreview(S, req);
+const { pollKb, rebuildKb, stopKbPoll } = createKnowledgeBase(S, req);
 
 function handleAuthExpired() {
   const hadUser = !!S.user;
@@ -112,21 +39,6 @@ function handleAuthExpired() {
 function clearAuthToken() {
   authToken = '';
   try { localStorage.removeItem('trace.authToken'); } catch (e) {}
-}
-
-/* ── Toast 与确认弹窗 ───────────────────────────────────────────────── */
-
-function toast(msg, kind = 'ok', duration = 2800) {
-  const root = $('#toast-root');
-  while (root.children.length >= 3) root.firstElementChild.remove();
-  const ic = kind === 'err' ? 'warn' : 'checkcircle';
-  const t = el('div', 'toast' + (kind === 'err' ? ' err' : ''), `${icon(ic)}<span>${esc(msg)}</span><i class="t-life"></i>`);
-  t.querySelector('.t-life').style.animationDuration = duration + 'ms';
-  root.appendChild(t);
-  setTimeout(() => {
-    t.classList.add('out');
-    setTimeout(() => t.remove(), 280);
-  }, duration);
 }
 
 let confirmResolve = null;
@@ -208,130 +120,6 @@ function renderRich(raw) {
   }).join('');
 }
 
-/* ── 代码安全高亮 ───────────────────────────────────────────────────── */
-
-const CODE_RE = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(#[^\n]*|\/\/[^\n]*)|\b(\d+(?:\.\d+)?)\b|\b(def|class|return|if|else|elif|for|while|import|from|as|async|await|function|const|let|var|new|try|except|catch|finally|raise|True|False|None|true|false|null|in|is|not|and|or|with|yield|export|default|public|private|static|void|int|boolean|package)\b|([A-Za-z_]\w*)(?=\s*\()/g;
-
-function highlightLine(line) {
-  if (!line) return ' ';
-  let out = '', last = 0, m;
-  CODE_RE.lastIndex = 0;
-  while ((m = CODE_RE.exec(line)) !== null) {
-    out += esc(line.slice(last, m.index));
-    const cls = m[1] ? 'tok-s' : m[2] ? 'tok-c' : m[3] ? 'tok-n' : m[4] ? 'tok-k' : 'tok-f';
-    out += `<span class="${cls}">${esc(m[0])}</span>`;
-    last = CODE_RE.lastIndex;
-    if (!m[0]) CODE_RE.lastIndex++;
-  }
-  out += esc(line.slice(last));
-  return out || ' ';
-}
-
-/* ── 状态 ───────────────────────────────────────────────────────────── */
-
-const NAV_KEY = 'cedar.nav.v1';
-
-const S = {
-  store: { sessions: [], cur: null },
-  ws: null,
-  tree: null,
-  files: 0,
-  open: new Set(),
-  sel: null,
-  selContent: '',
-  wrap: localStorage.getItem('trace.wrap') === '1',
-  kb: null,
-  kbTimer: null,
-  pending: null,
-  busy: false,
-  filter: '',
-  cmdIdx: 0,
-  cmdItems: [],
-  user: null,
-  booted: false,
-  booting: null,
-  animateAll: true,
-  msgIds: new Set(),
-  stepPrev: new Map(),
-  stepChangedAt: new Map(),
-  gateTimer: null,
-  nav: { paths: [], expanded: {}, recentOpen: true },
-  busySid: null,
-  perm: 'ask',
-};
-
-function userKey(key) {
-  return key + '.u' + S.user.id;
-}
-
-function loadNav() {
-  try {
-    const d = JSON.parse(localStorage.getItem(userKey(NAV_KEY)) || 'null');
-    if (d && Array.isArray(d.paths)) {
-      return {
-        paths: d.paths.filter((p) => typeof p === 'string' && p),
-        expanded: (d.expanded && typeof d.expanded === 'object') ? d.expanded : {},
-        recentOpen: d.recentOpen !== false,
-      };
-    }
-  } catch (e) { /* 忽略损坏数据 */ }
-  return { paths: [], expanded: {}, recentOpen: true };
-}
-function saveNav() {
-  try { localStorage.setItem(userKey(NAV_KEY), JSON.stringify(S.nav)); } catch (e) { /* 忽略配额异常 */ }
-}
-function registerProject(path) {
-  if (!path) return;
-  let dirty = false;
-  if (!S.nav.paths.includes(path)) { S.nav.paths.unshift(path); dirty = true; }
-  if (S.nav.expanded[path] === undefined) { S.nav.expanded[path] = true; dirty = true; }
-  if (dirty) saveNav();
-}
-
-const blankEl = document.getElementById('blank');
-const composerEl = document.querySelector('.stage .composer');
-let previewToken = 0;
-
-function storeKey() {
-  return S.user ? LS_KEY + '.u' + S.user.id : LS_KEY;
-}
-
-let _cedarDiskSyncTimer = null;
-function syncSessionsToCedarDisk() {
-  if (!S.user || !Array.isArray(S.store.sessions)) return;
-  const groups = {};
-  for (const s of S.store.sessions) {
-    const p = s.projectPath || S.ws;
-    if (!p) continue;
-    (groups[p] = groups[p] || []).push(s);
-  }
-  if (!Object.keys(groups).length) return;
-  req('/api/sessions/sync', { groups }).catch(() => { /* 本地落盘失败不影响聊天 */ });
-}
-function scheduleCedarDiskSync() {
-  if (!S.user) return;
-  clearTimeout(_cedarDiskSyncTimer);
-  _cedarDiskSyncTimer = setTimeout(syncSessionsToCedarDisk, 500);
-}
-
-function saveStore() {
-  try { localStorage.setItem(storeKey(), JSON.stringify(S.store)); } catch (e) { /* 忽略配额异常 */ }
-  scheduleCedarDiskSync();
-}
-
-function loadStore() {
-  S.store = { sessions: [], cur: null };
-  try {
-    const key = storeKey();
-    // 历史无账号键仅供首个本地账号迁移。
-    const rawText = localStorage.getItem(key) || (S.user?.id === 1 ? localStorage.getItem(LS_KEY) : null);
-    const raw = JSON.parse(rawText || 'null');
-    if (raw && Array.isArray(raw.sessions)) S.store = raw;
-  } catch (e) { /* 忽略损坏数据 */ }
-  if (!S.store.sessions.length) S.store.sessions.push(newSession());
-  if (!S.store.sessions.some((s) => s.id === S.store.cur)) S.store.cur = S.store.sessions[0].id;
-}
-
 function bumpText(node, val) {
   if (!node) return;
   const s = String(val);
@@ -339,14 +127,6 @@ function bumpText(node, val) {
     node.textContent = s;
     if (node.animate) node.animate([{ transform: 'scale(1.2)', opacity: .55 }, { transform: 'scale(1)', opacity: 1 }], { duration: 260, easing: 'cubic-bezier(.22,1,.36,1)' });
   }
-}
-
-function newSession() {
-  return { id: uid(), title: '新会话', at: Date.now(), projectPath: S.ws || null, msgs: [] };
-}
-
-function cur() {
-  return S.store.sessions.find((s) => s.id === S.store.cur) || S.store.sessions[0];
 }
 
 function closeDrawers() {
@@ -603,124 +383,6 @@ function stepRow(st) {
   return row;
 }
 
-const APPROVAL_MODE_META = {
-  write:   { tag: 'WRITE',   label: '整文件覆盖',           cls: 'write' },
-  append:  { tag: 'APPEND',  label: '追加到文件末尾',       cls: 'append' },
-  replace: { tag: 'REPLACE', label: '局部替换',             cls: 'replace' },
-  move:    { tag: 'MOVE',    label: '移动 / 重命名',        cls: 'move' },
-  delete:  { tag: 'DELETE',  label: '删除文件 · 已备份可恢复', cls: 'delete' },
-  mkdir:   { tag: 'MKDIR',   label: '新建文件夹',           cls: 'move' },
-  tool:    { tag: 'TOOL',    label: '自造新工具',           cls: 'move' },
-  custom:  { tag: 'CUSTOM',  label: '运行自定义工具',       cls: 'move' },
-};
-function modeMeta(it) { return APPROVAL_MODE_META[it.mode] || APPROVAL_MODE_META.write; }
-function approvalMetaText(it, withSize = true) {
-  const meta = modeMeta(it);
-  if (it.mode === 'move') return meta.label + (it.overwrite ? ' · 覆盖同名文件' : '');
-  if (it.mode === 'replace') {
-    const lines = String(it.old_text || '').split('\n').length;
-    return `${meta.label} · 原 ${lines} 行${it.replace_all ? ' · 替换全部匹配项' : ''}`;
-  }
-  if (it.mode === 'mkdir') return meta.label;
-  if (it.mode === 'custom') return it.tool + ' · 以本机用户权限运行，核对代码和参数后再批准';
-  if (it.mode === 'tool') {
-    const n = String(it.content || '').split('\n').filter(Boolean).length;
-    return `${meta.label} · ${n} 行代码`;
-  }
-  const c = String(it.content || '');
-  return `${meta.label} · ${c.length} 字符 · ${c ? c.split('\n').length : 0} 行`;
-}
-function approvalPreviewHtml(it, maxLen = 900) {
-  if (it.mode === 'mkdir') {
-    return `<pre class="mv-pre">+ 新建目录：${esc(it.path || '')}/</pre>`;
-  }
-  if (it.mode === 'tool' || it.mode === 'custom') {
-    const source = it.code ? `<pre>${esc(it.code)}</pre>` : '';
-    return source + `<pre>${esc(it.content || '')}</pre>`;
-  }
-  if (it.mode === 'move') {
-    return `<pre class="mv-pre">${esc(it.path || '')}\n→  ${esc(it.dst || '')}</pre>`;
-  }
-  if (it.mode === 'replace') {
-    const o = String(it.old_text || '').slice(0, maxLen);
-    const n = String(it.content || '').slice(0, maxLen);
-    return `<div class="diff-pair">` +
-      `<pre class="diff-pre del">- ${esc(o).replace(/\n/g, '\n- ')}</pre>` +
-      `<pre class="diff-pre add">+ ${esc(n).replace(/\n/g, '\n+ ')}</pre></div>`;
-  }
-  const c = String(it.content || '');
-  return c ? `<pre>${esc(c.slice(0, maxLen))}${c.length > maxLen ? '\n…' : ''}</pre>` : '';
-}
-
-function approvalCard(m) {
-  const ap = m.approval;
-  const card = el('div', 'approve');
-  const chosen = ap.picked || {};
-  ap.items.forEach((it) => { if (chosen[it.tool_call_id] === undefined) chosen[it.tool_call_id] = true; });
-  ap.picked = chosen;
-
-  const head = el('div', 'ah');
-  const hasOnlyTool = ap.items.length && ap.items.every((it) => it.mode === 'tool');
-  const hasToolMix = ap.items.some((it) => it.mode === 'tool') && !hasOnlyTool;
-  const gateTag = hasOnlyTool ? '批准后才注册工具' : (hasToolMix ? '未执行 · 待审批' : '未落盘 · 工作区内');
-  head.innerHTML =
-    `<span class="ah-ic">${icon('shield')}</span>` +
-    `<span>${ap.items.length} 项变更等待审批</span>` +
-    `<span class="sp"></span>` +
-    `<span class="gate-tag">${gateTag}</span>`;
-  card.appendChild(head);
-
-  ap.items.forEach((it) => {
-    const row = el('div', 'ai');
-    const cb = el('div', 'cbx' + (chosen[it.tool_call_id] ? ' on' : ''), icon('check'));
-    cb.setAttribute('role', 'checkbox');
-    cb.tabIndex = 0;
-    cb.setAttribute('aria-checked', chosen[it.tool_call_id] ? 'true' : 'false');
-
-    const toggle = () => {
-      const on = !ap.picked[it.tool_call_id];
-      ap.picked[it.tool_call_id] = on;
-      cb.classList.toggle('on', on);
-      cb.setAttribute('aria-checked', String(on));
-      syncApprovalFoot(card, ap);
-      saveStore();
-    };
-    cb.addEventListener('click', toggle);
-    cb.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } });
-
-    const body = el('div');
-    const meta = modeMeta(it);
-    body.innerHTML =
-      `<div class="fn">${esc(it.path)}</div>` +
-      `<div class="meta">${esc(approvalMetaText(it))}</div>` +
-      approvalPreviewHtml(it, 900);
-
-    const chip = el('span', 'mode-tag mt-' + meta.cls, meta.tag);
-    row.append(cb, body, chip);
-    card.appendChild(row);
-  });
-
-  const foot = el('div', 'af');
-  foot.innerHTML =
-    `<span class="hint mono"></span>` +
-    `<span class="sp"></span>` +
-    `<button class="btn" type="button" data-act="deny">全部拒绝</button>` +
-    `<button class="btn" type="button" data-act="all">全部允许</button>` +
-    `<button class="btn write" type="button" data-act="go">执行选中</button>`;
-  foot.querySelector('[data-act="deny"]').onclick = () => decide(m, null, 'deny');
-  foot.querySelector('[data-act="all"]').onclick = () => decide(m, null, 'all');
-  foot.querySelector('[data-act="go"]').onclick = () => decide(m, ap.picked, 'pick');
-  card.appendChild(foot);
-  syncApprovalFoot(card, ap);
-  return card;
-}
-
-function syncApprovalFoot(card, ap) {
-  const n = ap.items.filter((x) => ap.picked[x.tool_call_id]).length;
-  card.querySelector('.af .hint').textContent = `已选 ${n}/${ap.items.length} 项`;
-  card.querySelector('.af .btn.write').disabled = n === 0;
-}
-
 function buildThinkEl(m) {
   const card = el('div', 'think' + (m.thinkCollapsed ? ' closed' : '') + (m.streaming ? ' live' : ''));
   const hd = el('button', 'th-hd');
@@ -959,7 +621,7 @@ function buildMsgEl(m, doAll) {
   }
   if (!useTl && m.steps && m.steps.length) wrap.appendChild(buildTraceEl(m));
 
-  if (m.approval && !m.approval.done) wrap.appendChild(approvalCard(m));
+  if (m.approval && !m.approval.done) wrap.appendChild(approvalCard(m, decide, saveStore));
 
   const denied = (m.steps || []).filter((x) => x.state === 'deny');
   if (denied.length) {
@@ -1114,44 +776,6 @@ function noteErr(e) {
   pushMsg({ id: uid(), role: 'a', text: '请求失败：' + text, err: true });
   renderStream();
   toast('请求失败：' + raw.slice(0, 80), 'err', 4200);
-}
-
-async function streamChat(body, onEvent, signal) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (authToken) headers['Authorization'] = 'Bearer ' + authToken;
-  if (S.ws) headers['X-Cedar-Workspace'] = encodeURIComponent(S.ws);
-  const r = await fetch('/api/chat/stream', {
-    method: 'POST', headers, body: JSON.stringify(body), signal,
-  });
-  if (!r.ok) {
-    let detail = `HTTP ${r.status}`;
-    try { const j = await r.json(); detail = j.detail || j.message || detail; } catch (e) { /* 忽略非 JSON */ }
-    if (r.status === 401) handleAuthExpired();
-    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
-  }
-  const reader = r.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let buf = '';
-  const handleBlock = (block) => {
-    const lines = block.split(/\r?\n/)
-      .filter((l) => l.startsWith('data:'))
-      .map((l) => l.slice(5).replace(/^ /, ''));
-    if (!lines.length) return;
-    try { onEvent(JSON.parse(lines.join('\n'))); } catch (e) { /* 忽略不完整事件 */ }
-  };
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let sep;
-    while ((sep = buf.match(/\r?\n\r?\n/))) {
-      const block = buf.slice(0, sep.index);
-      buf = buf.slice(sep.index + sep[0].length);
-      handleBlock(block);
-    }
-  }
-  buf += decoder.decode();
-  if (buf.trim()) handleBlock(buf);
 }
 
 let activeAbort = null;
@@ -1360,7 +984,7 @@ async function send(text) {
 }
 
 async function decide(m, picked, kind) {
-  if (S.busy || !m || !m.approval) return;
+  if (S.busy || !m?.approval || m.approval.done) return;
   const ap = m.approval;
   const ownerSession = S.store.sessions.find((s) => s.msgs && s.msgs.includes(m))
     || S.store.sessions.find((s) => s.id === ap.sid)
@@ -1371,34 +995,9 @@ async function decide(m, picked, kind) {
     renderChanges();
     return;
   }
-  const body = { session_id: ap.sid || ownerSession.id, workspace: apWs, approval_id: ap.approvalId };
-  const results = {};
-
-  if (kind === 'deny') {
-    body.deny = true;
-    ap.items.forEach((it) => { results[it.tool_call_id] = false; });
-  } else if (kind === 'all') {
-    body.approve = true;
-    ap.items.forEach((it) => { results[it.tool_call_id] = true; });
-  } else {
-    body.decisions = {};
-    ap.items.forEach((it) => {
-      const ok = !!(picked && picked[it.tool_call_id]);
-      body.decisions[it.tool_call_id] = ok;
-      results[it.tool_call_id] = ok;
-    });
-  }
-
-  const prevStates = (m.steps || []).map((st) => st.state);
+  const decision = beginDecision(m, picked, kind, ownerSession.id, apWs);
+  const { body } = decision;
   const session = S.store.sessions.find((s) => s.id === body.session_id) || cur();
-  ap.done = true;
-  // 审批通过只表示允许执行，成功与否取决于工具结果。
-  const pending = (m.steps || []).filter((st) => st.state === 'wait');
-  pending.forEach((st, i) => {
-    st.tcId ||= ap.items[i]?.tool_call_id;
-    st.state = results[st.tcId] ? 'run' : 'deny';
-  });
-  m.traceClosed = true;
   S.pending = null;
   saveStore();
   setBusy(true);
@@ -1408,16 +1007,10 @@ async function decide(m, picked, kind) {
 
   try {
     const turn = await runStreamTurn(body, session);
-    pending.forEach((st) => {
-      if (st.state === 'run') {
-        const actual = turn?.steps.find((step) => step.tcId === st.tcId);
-        st.state = actual?.state || 'err';
-      }
-    });
+    decision.finish(turn?.steps);
     saveStore();
   } catch (e) {
-    ap.done = false;
-    (m.steps || []).forEach((st, i) => { if (prevStates[i] !== undefined) st.state = prevStates[i]; });
+    decision.rollback();
     S.pending = ap;
     saveStore();
     noteErr(e);
@@ -1777,7 +1370,7 @@ async function pickWs(opts = {}) {
       $('#ws-input').focus();
       return null;
     }
-    stopWorkspaceTimers();
+    stopKbPoll();
     S.ws = d.workspace || S.ws;
     S.sel = null;
     S.tree = null;
@@ -1810,7 +1403,7 @@ async function applyWsPath(p, opts = {}) {
   st.textContent = '正在应用工作目录…';
   try {
     const d = await req('/api/workspace/set', { path: p });
-    stopWorkspaceTimers();
+    stopKbPoll();
     S.ws = d.workspace || p;
     S.sel = null;
     S.tree = null;
@@ -1978,63 +1571,6 @@ function treeRow(n, lv) {
 
 $('#tree-q').addEventListener('input', renderTree);
 $('#refresh-files').addEventListener('click', refreshFiles);
-
-/* ── 文件预览 ───────────────────────────────────────────────────────── */
-
-function clearPreview() {
-  previewToken++;
-  S.selContent = '';
-  $('#pv-name').textContent = '未选择文件';
-  $('#pv-mode').hidden = true;
-  $('#pv-code').innerHTML = '<div class="ph">从上方文件树选择一个文件，这里显示带语法着色的只读内容。</div>';
-  $('#pv-foot').textContent = 'UTF-8 · 只读预览';
-}
-
-function renderPreviewContent(content) {
-  const code = $('#pv-code');
-  code.classList.toggle('wrap', S.wrap);
-  $('#pv-wrap').classList.toggle('on', S.wrap);
-  code.innerHTML = '';
-  if (!content) {
-    code.innerHTML = '<div class="ph">这是一个空文件。</div>';
-    return;
-  }
-  const allLines = content.split('\n');
-  const maxLines = 1500;
-  const frag = document.createDocumentFragment();
-  allLines.slice(0, maxLines).forEach((ln, i) => {
-    const row = el('div', 'l');
-    row.innerHTML = `<span class="ln">${i + 1}</span><span class="tx">${highlightLine(ln)}</span>`;
-    frag.appendChild(row);
-  });
-  code.appendChild(frag);
-  code.parentElement.scrollTop = 0;
-  const extra = allLines.length > maxLines ? ` · 预览前 ${maxLines} 行` : '';
-  return `${allLines.length} 行 · ${new Blob([content]).size} B${extra} · 只读`;
-}
-
-async function preview(path) {
-  const token = ++previewToken;
-  $('#pv-name').textContent = path;
-  $('#pv-mode').hidden = false;
-  $('#pv-mode').textContent = '只读';
-  $('#pv-code').innerHTML = '<div class="ph">正在读取文件…</div>';
-  $('#pv-foot').textContent = '读取中…';
-  try {
-    const d = await req('/api/read', { path, offset: 1, limit: 0 });
-    if (token !== previewToken) return;
-    const content = d.content == null ? '' : String(d.content);
-    S.selContent = content;
-    $('#pv-foot').textContent = renderPreviewContent(content);
-    const pc = $('#pv-code');
-    pc.classList.remove('fade-in'); void pc.offsetWidth; pc.classList.add('fade-in');
-  } catch (e) {
-    if (token !== previewToken) return;
-    S.selContent = '';
-    $('#pv-code').innerHTML = `<div class="ph error">读取失败：${esc(e.message)}</div>`;
-    $('#pv-foot').textContent = '读取失败';
-  }
-}
 
 $('#pv-locate').addEventListener('click', () => {
   if (!S.sel) { toast('请先在文件树中选择一个文件'); return; }
@@ -2556,134 +2092,6 @@ document.addEventListener('keydown', (e) => {
   closeDrawers();
 });
 
-/* ── 知识库索引 ─────────────────────────────────────────────────────── */
-
-function renderKb(st) {
-  S.kb = st;
-  const oldPbarW = $$('#idx-bars .pbar i').map((x) => x.style.width);
-  const line = $('#kb-line');
-  const bar = $('#kb-bar');
-  const fill = $('#kb-fill');
-  const note = $('#kb-note');
-
-  if (!st) {
-    line.textContent = '— 片段';
-    $('#bar-index').textContent = '索引未建立';
-    return;
-  }
-
-  const total = st.total_chunks != null ? st.total_chunks : (st.chunks_indexed || 0);
-  const done = st.chunks_done != null ? st.chunks_done : total;
-
-  if (st.status === 'running') {
-    line.textContent = `${done}/${total}`;
-    bar.hidden = false;
-    fill.style.width = (total ? Math.round((done / total) * 100) : 6) + '%';
-    note.hidden = false;
-    note.classList.remove('bad');
-    note.textContent = st.current_file ? `处理中：${st.current_file}` : (st.message || '正在后台重建…');
-  } else if (st.status === 'error') {
-    line.textContent = '索引异常';
-    bar.hidden = true;
-    note.hidden = false;
-    note.classList.add('bad');
-    note.textContent = st.message || '重建失败，请稍后重试';
-  } else if (st.status === 'done') {
-    line.textContent = `${total} 片段`;
-    bar.hidden = true;
-    note.hidden = true;
-  } else {
-    line.textContent = total ? `${total} 片段` : '未建立';
-    bar.hidden = true;
-    note.hidden = !st.message;
-    note.textContent = st.message || '';
-  }
-
-  $('#idx-chunks').textContent = total;
-  $('#idx-files').textContent = st.files_done || st.total_files || 0;
-  $('#idx-bars').innerHTML = '';
-  const mk = (label, a, b) => {
-    const w = el('div', 'pbar-row');
-    const pct = b ? Math.min(100, Math.round((a / b) * 100)) : 0;
-    w.innerHTML =
-      `<div class="pl"><span>${label}</span><span class="mono">${a} / ${b || 0} (${pct}%)</span></div>` +
-      `<div class="pbar"><i style="width:${pct}%"></i></div>`;
-    return w;
-  };
-  $('#idx-bars').append(mk('文件扫描进度', st.files_done || 0, st.total_files || 0));
-  $('#idx-bars').append(mk('片段向量化进度', done, total));
-  if (oldPbarW.length && oldPbarW.some(Boolean)) {
-    $$('#idx-bars .pbar i').forEach((barEl, i) => {
-      const from = oldPbarW[i];
-      const to = barEl.style.width;
-      if (from && from !== to) barEl.animate([{ width: from }, { width: to }], { duration: 460, easing: 'cubic-bezier(.22,1,.36,1)' });
-    });
-  }
-  $('#idx-when').textContent =
-    st.status === 'running' ? '正在后台重建' :
-    st.status === 'done' ? '索引已就绪' :
-    st.status === 'error' ? '上次构建失败' : '尚未建立';
-  $('#bar-index').textContent = total ? `索引 ${total} 片段` : '索引未建立';
-
-  if (st.status === 'running') startKbPoll();
-}
-
-function startKbPoll() {
-  if (S.kbTimer) return;
-  const workspace = S.ws;
-  S.kbTimer = setInterval(async () => {
-    try {
-      const st = await req('/api/kb/progress');
-      renderKb(st);
-      if (st.status !== 'running') {
-        clearInterval(S.kbTimer);
-        S.kbTimer = null;
-      }
-    } catch (e) {
-      if (workspace !== S.ws) return;
-      clearInterval(S.kbTimer);
-      S.kbTimer = null;
-    }
-  }, 1600);
-}
-
-async function pollKb(initial) {
-  const workspace = S.ws;
-  try {
-    const st = await req('/api/kb/progress');
-    renderKb(st);
-    if (st.status === 'running') startKbPoll();
-  } catch (e) {
-    if (initial && workspace === S.ws) renderKb(null);
-  }
-}
-
-async function rebuildKb() {
-  const btns = [$('#kb-btn'), $('#idx-rebuild')];
-  btns.forEach((b) => { b.disabled = true; });
-  try {
-    const d = await req('/api/kb/rebuild', {});
-    const st = await req('/api/kb/progress');
-    renderKb(st);
-    if (d.message) {
-      const note = $('#kb-note');
-      note.hidden = false;
-      note.classList.remove('bad');
-      note.textContent = d.message;
-    }
-    toast(d.started_new === false ? '索引任务已在后台运行' : '知识库重建已在后台启动');
-    startKbPoll();
-  } catch (e) {
-    const note = $('#kb-note');
-    note.hidden = false;
-    note.classList.add('bad');
-    note.textContent = '重建失败：' + e.message;
-    toast('索引重建失败：' + e.message, 'err', 4000);
-  } finally {
-    btns.forEach((b) => { b.disabled = false; });
-  }
-}
-
 $('#kb-btn').addEventListener('click', rebuildKb);
 $('#idx-rebuild').addEventListener('click', rebuildKb);
 
@@ -2745,13 +2153,9 @@ function updateStrength() {
   $('#pws-label').textContent = label;
 }
 
-function stopWorkspaceTimers() {
-  if (S.kbTimer) { clearInterval(S.kbTimer); S.kbTimer = null; }
-}
-
 function showAuthGate(message) {
   if (S.gateTimer) { clearTimeout(S.gateTimer); S.gateTimer = null; }
-  stopWorkspaceTimers();
+  stopKbPoll();
   closeModal();
   closeCmdk();
   if (confirmResolve) closeConfirm(false);
@@ -2861,7 +2265,7 @@ async function doLogout() {
   clearAuthToken();
   S.user = null;
   S.ws = null;
-  clearTimeout(_cedarDiskSyncTimer);
+  cancelDiskSync();
   S.booted = false;
   S.booting = null;
   btn.disabled = false;

@@ -1,6 +1,6 @@
 # Cedar
 
-[最新版本](https://github.com/yuan-guan/cedar/releases/latest) · [更新日志](CHANGELOG.md) · [开发与发布规范](AGENTS.md)
+[最新版本](https://github.com/yuan-guan/cedar/releases/latest) · [开发计划](PLAN.md) · [更新日志](CHANGELOG.md) · [开发与发布规范](AGENTS.md)
 
 **让 AI 在本地项目里找出依据，由你决定哪些修改写入文件。**
 
@@ -125,6 +125,24 @@ echo "$demo"
 | [MCP 服务](backend/mcpsvc/server.py) | 通过 stdio 提供[文件、检索与 Git 工具](backend/tools/)，并加载自定义工具 |
 | [知识库](backend/tools/kb.py) | 文本切片、向量生成、关键词检索和排序，后台任务由 [kb_job.py](backend/kb_job.py) 管理 |
 
+### 模块与依赖方向
+
+后端从 [chat.py](backend/api/chat.py) 调用 [agent.py](backend/agent.py) 的 `run_agent_graph` 和 `stream_agent_graph`。两个入口共用同一会话和审批断点。[graph.py](backend/agent_runtime/graph.py) 负责图路由、编译和 SQLite 连接，[context.py](backend/agent_runtime/context.py) 区分可持久化的图状态与单次请求的事件队列。
+
+- [model.py](backend/agent_runtime/model.py) 调用模型，由 [responses.py](backend/agent_runtime/responses.py) 处理文本工具调用、分片标签和最终回复。
+- [approval.py](backend/agent_runtime/approval.py) 生成审批卡、校验恢复请求，收到决定后执行获准变更。同批只读调用复用 [execution.py](backend/agent_runtime/execution.py)。两个模块都通过 [mcp_client.py](backend/agent_runtime/mcp_client.py) 调用工具。
+- [verification.py](backend/agent_runtime/verification.py) 根据工具结果检查完成情况。它和执行节点共用 [tool_calls.py](backend/agent_runtime/tool_calls.py) 的参数解析与失败判定。节点不反向导入对话入口。
+
+前端由 [index.html](frontend/index.html) 加载 ES 模块 [app.js](frontend/js/app.js)，负责绑定页面事件和组装以下模块。各模块都不依赖 `app.js`，通用的元素创建、转义和时间格式化放在 [ui.js](frontend/js/ui.js)。
+
+| 模块 | 职责 |
+| --- | --- |
+| [api.js](frontend/js/api.js) | 设置鉴权、工作区请求头，解析 SSE 分片并丢弃旧账号或旧项目的响应 |
+| [sessions.js](frontend/js/sessions.js) | 管理会话和导航状态，按账号保存并按项目同步 |
+| [approval.js](frontend/js/approval.js) | 渲染审批卡，组装逐项决定，按工具调用 ID 更新状态或回滚 |
+| [preview.js](frontend/js/preview.js) | 读取文件并高亮预览，忽略已过期的读取结果 |
+| [kb.js](frontend/js/kb.js) | 发起重建，串行轮询进度，切换工作区时停止旧轮询 |
+
 ### 调用 HTTP API
 
 启动后可在 [API 文档](http://127.0.0.1:3200/docs) 查看接口和请求参数。通过 `POST /api/auth/register` 或 `POST /api/auth/login` 获取令牌，后续业务请求携带 `Authorization: Bearer <token>`。
@@ -153,4 +171,14 @@ echo "$demo"
 
 ### 离线检查
 
-在根目录运行 `.venv/bin/python -m unittest discover -v`。测试使用临时工作目录和模拟模型，无需启动 Ollama。前端为静态资源，可用 `node --check frontend/js/app.js` 检查脚本语法。
+持续集成使用 Python 3.13 和 Node.js 24。在仓库根目录执行以下命令，安装依赖后只需运行最后一行。前端直接提供静态文件，无需安装 npm 包或构建。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+bash scripts/check.sh
+```
+
+[GitHub Actions](.github/workflows/ci.yml) 在每个 PR 和推送到 `main` 时执行同一份[检查脚本](scripts/check.sh)，覆盖 Python 编译、离线测试、全部前端模块语法、Node 测试、Shell 语法和 Git 差异检查。测试使用临时工作区和模拟模型，无需配置密钥、启动 Ollama 或打开浏览器。
+
+单独检查后端可运行 `.venv/bin/python -m unittest discover -v`。[接口对照测试](tests/test_chat.py) 通过本地 MCP 实际写入临时文件，关闭并重新打开 SQLite 检查点，核对两种接口的审批结果和重复提交行为。单独检查前端可运行 `node --test tests/*.test.mjs`。

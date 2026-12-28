@@ -2,7 +2,6 @@
 import asyncio
 import json
 import os
-import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -11,38 +10,15 @@ from urllib.parse import quote
 
 import httpx
 
-# 导入模块时也会初始化 SQLite。测试进程不能接触用户的数据库和本地工具。
-_import_home = tempfile.TemporaryDirectory()
-unittest.addModuleCleanup(_import_home.cleanup)
-with patch.dict(os.environ, CEDAR_HOME=_import_home.name, CEDAR_CUSTOM_TOOLS="false",
-                TRACE_AUTH_DB=str(Path(_import_home.name) / "auth.sqlite")):
-    from backend import __version__, agent, auth_store, config, kb_state
-    from backend.main import app
-    from backend.tools import custom_factory, delete, kb
-    from backend.tools.edit import replace_in_file
-    from backend.tools.move import move_file
-    from backend.tools.write import write_file
-
-
-class WorkspaceFixture:
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name).resolve()
-        self.a, self.b, self.home = root / "项目 A", root / "B", root / "state"
-        for path in (self.a, self.b, self.home):
-            path.mkdir()
-        self.enterContext(patch.dict(os.environ, CEDAR_HOME=str(self.home), CEDAR_CUSTOM_TOOLS="false"))
-        self.enterContext(patch.multiple(
-            config, CEDAR_HOME=self.home, CEDAR_SESSIONS_DIR=self.home / "sessions",
-            WORKSPACE_STATE_FILE=self.home / "workspace_state", AGENT_WORKSPACE=self.a,
-        ))
-        self.enterContext(patch.object(delete, "TRASH_DIR", self.home / "trash"))
-        self.enterContext(patch.object(auth_store, "DB_PATH", self.home / "auth.sqlite"))
-        auth_store.init_db()
-        self.enterContext(patch.multiple(agent, CHECKPOINT_DB=self.home / "checkpoints.sqlite",
-                                         GRAPH=None, CUSTOM_TOOLS_ENABLED=False, LLM_API_KEY="test"))
-        config.set_active_workspace(self.a)
+from tests.support import WorkspaceFixture, agent, app, call, config
+from backend import __version__, kb_state
+from backend.agent_runtime import graph
+from backend.agent_runtime.mcp_client import MCPToolClient
+from backend.agent_runtime.verification import _turn_audit
+from backend.tools import custom_factory, delete, kb
+from backend.tools.edit import replace_in_file
+from backend.tools.move import move_file
+from backend.tools.write import write_file
 
 
 class Files(WorkspaceFixture, unittest.TestCase):
@@ -133,11 +109,6 @@ class Files(WorkspaceFixture, unittest.TestCase):
                 self.assertEqual(custom_factory.execute_custom_tool("check_env", {}), "absent")
 
 
-def call(tool, call_id, **kwargs):
-    return {"type": "function", "id": call_id,
-            "function": {"name": tool, "arguments": json.dumps(kwargs)}}
-
-
 class Tasks(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls = [call("read_file", "read", path="a"), call("write_file", "one", path="a", content="1"),
@@ -149,14 +120,13 @@ class Tasks(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
                    "tool_calls": self.calls if first else []}
             return {"iterations": state["iterations"] + 1, "messages": [msg]}
 
-        self.enterContext(patch.object(agent, "call_model", model))
+        self.enterContext(patch.object(graph, "call_model", model))
         self.enterContext(patch.object(agent, "ensure_connected", AsyncMock()))
         self.tools = AsyncMock(return_value="ok")
         self.enterContext(patch.object(agent.MCP_CLIENT, "call_tool", self.tools))
 
     async def asyncTearDown(self):
-        if agent.GRAPH:
-            await agent.GRAPH.checkpointer.conn.close()
+        await graph.close_graph()
 
     async def test_deny_wins_after_permission_change(self):
         first = await agent.run_agent_graph(message="修改文件", perm="ask")
@@ -185,7 +155,7 @@ class Tasks(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
         result = await agent.run_agent_graph(message="修改文件", perm="auto")
         self.assertFalse(result.get("need_approval"))
         self.assertEqual(self.tools.await_count, 3)
-        with patch.object(agent, "CUSTOM_TOOLS_ENABLED", True):
+        with patch.object(config, "CUSTOM_TOOLS_ENABLED", True):
             self.calls = [call("create_tool", "custom", name="demo", code="def run(): return 1")]
             result = await agent.run_agent_graph(message="创建工具", perm="auto")
             self.assertTrue(result["need_approval"])
@@ -205,8 +175,8 @@ class Tasks(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
             tc = call("replace_in_file", "reused", path="a", old_text=text, new_text="new")
             messages.extend([{"role": "assistant", "tool_calls": [tc]},
                              {"role": "tool", "tool_call_id": "reused", "content": result}])
-        self.assertEqual(agent._turn_audit(messages[:-2])["failed_changes"], ["replace_in_file a"])
-        self.assertEqual(agent._turn_audit(messages)["failed_changes"], [])
+        self.assertEqual(_turn_audit(messages[:-2])["failed_changes"], ["replace_in_file a"])
+        self.assertEqual(_turn_audit(messages)["failed_changes"], [])
 
     async def test_stream_decision_after_reopening_checkpoint(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
@@ -227,7 +197,7 @@ class Tasks(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_changed_custom_tool_requires_new_approval(self):
         self.calls = [call("demo", "custom")]
-        with patch.object(agent, "CUSTOM_TOOLS_ENABLED", True), \
+        with patch.object(config, "CUSTOM_TOOLS_ENABLED", True), \
                 patch.multiple(custom_factory, CUSTOM_TOOLS_DIR=self.home / "tools", CUSTOM_TOOLS_ENABLED=True):
             custom_factory.create_tool("demo", "test", "def run(): return 1")
             result = await agent.run_agent_graph(message="test", perm="auto")
@@ -269,7 +239,7 @@ class Integration(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
             return [[1.0, 0.0] for _ in batch]
 
         with patch.object(kb, "_embed_once", embed), config.workspace_scope(self.a, 2):
-            client = agent.MCPToolClient()
+            client = MCPToolClient()
             try:
                 self.assertIn("已启动", await client.call_tool("rebuild_knowledge", {}))
                 self.assertTrue(await asyncio.to_thread(entered.wait, 3))
@@ -296,7 +266,7 @@ class Integration(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("access-control-allow-origin", response.headers)
 
     async def test_mcp_uses_request_workspace(self):
-        client = agent.MCPToolClient()
+        client = MCPToolClient()
         self.addAsyncCleanup(client.close)
         await client.connect()
         self.assertNotIn("create_tool", [t["function"]["name"] for t in client.openai_tools])
