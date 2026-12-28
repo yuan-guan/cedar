@@ -96,7 +96,7 @@ echo "$demo"
 
 - **审批范围**。审批由 Cedar 的对话流程执行。直接调用文件 API 或从其他客户端连接 MCP 时，不经过这套审批。
 - **删除与恢复**。文件树和内置 `delete_file` 都只删除单个普通文件，删除前先备份到 `~/.cedar/trash/`。备份失败时保留原文件。重要项目请另做备份。
-- **自定义工具默认关闭**。仅在信任代码时设置 `CEDAR_CUSTOM_TOOLS=true` 并重启。各账号共用 [backend/custom_tools/](backend/custom_tools/) 中的工具。对话中创建和调用都需审批，代码变化会使原批准失效。Python 子进程拥有运行 Cedar 的系统用户权限，无法提供系统级隔离。
+- **自定义工具默认关闭**。插件按账号和项目保存。创建、升级和调用分别审批，插件只接收已授权文件的副本。详见[插件运行与迁移](#插件运行与迁移)。
 
 ## 查看任务进度与重试
 
@@ -105,6 +105,36 @@ echo "$demo"
 写入、追加和替换会回读文件并核对完整内容。移动会检查原路径和目标，删除会核对原路径和备份内容。若工具超时且磁盘状态不足以确认结果，Cedar 会标为「待核验」，请先检查文件。
 
 只有已批准、明确失败且文件内容未变的写入和替换操作可以点击「重试失败项」，每项最多重试两次。重试沿用原参数，跳过已成功或被拒绝的操作。若文件在此期间发生变化，Cedar 会停止该项写入。发起新任务后，原任务的重试入口失效。
+
+## 插件运行与迁移
+
+只有需要运行 Python 插件时才需要 Docker。先准备可信的本地 Docker 服务和 `python:3.12-slim` 镜像，再设置 `CEDAR_CUSTOM_TOOLS=true` 并重启。Cedar 不会自动拉取镜像。没有可用的隔离环境时，插件执行会被阻止，内置工具仍可使用。
+
+| 环境 | 支持情况 |
+| --- | --- |
+| macOS + Colima | 已实测本地 Unix 套接字、Linux 容器和 cgroup v2 |
+| Linux + Docker | 使用同一执行路径，需要本地 Unix 套接字和 cgroup v2，尚未在原生 Linux 主机验收 |
+| Windows、远程 Docker 或无法确认资源限制 | 阻止执行 |
+
+在对话中请求创建插件时，说明需要读取的具体文件。审批卡会显示版本、入口、参数、Python 代码和权限。每次调用只复制 `permissions.read` 中列出的相对文件，默认不复制文件。最多 32 个普通文件，合计不超过 2 MiB，拒绝符号链接和硬链接。`permissions.network` 只能为 `false`。插件可用 `safe_path("docs/guide.md").read_text()` 读取副本，输出可能发送给当前对话模型，批准前请核对文件与参数。
+
+每次执行使用独立的非 root 容器，禁用外部网络，根文件系统只读。容器不挂载项目目录，临时工作区上限 8 MiB。限制为 0.5 个 CPU、128 MiB 内存、16 个进程和 256 KiB 输出。超时默认为 25 秒，可设为 2 至 60 秒。退出后销毁容器。要写回项目，请使用内置文件工具。
+
+### 管理与升级
+
+清单位于 `$CEDAR_HOME/plugins/u<账号 ID>/<项目键>/`。新插件从 `1.0.0` 开始，默认在当前账号和项目启用。升级时向 `create_tool` 提交完整代码、参数、权限和 `overwrite=true`，指定更高的三段版本号或省略版本号自动增加修订号。升级保留停用状态。代码、版本、权限或启用状态改变后，需拒绝原审批并重新发起。
+
+从 v0.4.0 或更早版本升级时，原 `backend/custom_tools/*.json` 保留在原处，不会自动加载。拒绝旧版待审批的插件操作。逐个检查旧工具的源码，用本地管理命令按项目导入。导入的插件默认停用且无文件权限，需要读取文件时先通过对话升级并声明权限。
+
+以下示例使用账号 1 和插件名 `check_docs`。请替换为本机账号 ID、实际项目目录和清单名。管理命令由本机用户执行，不经过对话审批。
+
+```bash
+.venv/bin/python -m backend.plugins --account 1 --workspace /path/to/project import-legacy check_docs
+.venv/bin/python -m backend.plugins --account 1 --workspace /path/to/project list
+.venv/bin/python -m backend.plugins --account 1 --workspace /path/to/project enable check_docs
+```
+
+用 `disable` 停用插件。`remove` 只删除目标账号和项目中的插件清单，旧清单仍保留。独立 stdio 客户端需重新拉取工具列表，并自行配置审批。
 
 ## 模型与数据
 
@@ -119,7 +149,7 @@ echo "$demo"
 | `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY` | 沿用对话服务的地址和密钥 | 可单独指定向量服务 |
 | `AGENT_WORKSPACE` | 项目下的 `workspace/` | 仅在账号从未选择工作目录时使用 |
 | `CEDAR_CUSTOM_TOOLS` | `false` | 是否允许创建和加载自定义 Python 工具 |
-| `CEDAR_HOME` | `~/.cedar` | 存放账号、工作区状态、会话、索引和删除备份 |
+| `CEDAR_HOME` | `~/.cedar` | 存放账号、工作区状态、插件、会话、索引和删除备份 |
 
 **切换到远程服务前，请确认哪些数据可以发送。** 对话服务会收到消息和工具返回的文件内容。向量服务会收到建索引时的文本片段和检索时的查询。若只想把对话切到云端，请显式将 `EMBEDDING_BASE_URL` 和 `EMBEDDING_API_KEY` 保留为本地 Ollama 的配置。
 
@@ -192,6 +222,8 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 bash scripts/check.sh
 ```
+
+默认检查跳过需要 Docker 的集成测试。已准备本地镜像时，运行 `CEDAR_TEST_DOCKER=1 .venv/bin/python -m unittest -v tests.test_plugins`，验证真实对话审批、文件和网络权限、超时及异常退出后的清理。
 
 [GitHub Actions](.github/workflows/ci.yml) 在每个 PR 和推送到 `main` 时执行同一份[检查脚本](scripts/check.sh)，覆盖 Python 编译、离线测试、全部前端模块语法、Node 测试、Shell 语法和 Git 差异检查。测试使用临时工作区和模拟模型，无需配置密钥、启动 Ollama 或打开浏览器。
 

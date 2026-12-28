@@ -6,7 +6,7 @@ from typing import Optional
 
 from langchain_core.runnables import RunnableConfig
 
-from backend.tools.custom_factory import BUILTIN_TOOL_NAMES
+from backend.tools.plugin_spec import BUILTIN_TOOL_NAMES
 from .context import AgentState, ctx_from_config, emit, emit_note
 from .mcp_client import MCP_CLIENT
 from .planning import current_plan, record_tool

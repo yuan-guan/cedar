@@ -103,10 +103,15 @@ class Files(WorkspaceFixture, unittest.TestCase):
             kb._chunk_text("abc", size=2, overlap=2)
 
     def test_custom_runner_does_not_inherit_parent_secrets(self):
-        with patch.multiple(custom_factory, CUSTOM_TOOLS_DIR=self.home / "tools", CUSTOM_TOOLS_ENABLED=True):
-            custom_factory.create_tool("check_env", "test", 'def run():\n import os\n return os.getenv("LLM_API_KEY", "absent")')
-            with patch.dict(os.environ, LLM_API_KEY="test-marker"):
-                self.assertEqual(custom_factory.execute_custom_tool("check_env", {}), "absent")
+        with patch.object(config, "CUSTOM_TOOLS_ENABLED", True), patch.dict(os.environ, LLM_API_KEY="test-marker", DOCKER_HOST="unix:///docker.sock"):
+            custom_factory.create_tool("check_env", "test", 'def run(): return 1')
+            with patch("backend.tools.plugin_sandbox.shutil.which", return_value="/bin/docker"), \
+                    patch("backend.tools.plugin_sandbox._control", side_effect=["unix:///docker.sock", "test-id", ""]) as control, \
+                    patch("backend.tools.plugin_sandbox._start", return_value={"ok": True, "result": "1"}) as start:
+                self.assertEqual(custom_factory.execute_custom_tool("check_env", {}), "1")
+                self.assertNotIn("test-marker", repr(control.call_args_list) + repr(start.call_args))
+                self.assertIn("--network=none", control.call_args_list[1].args[0])
+                self.assertEqual(control.call_args.args[0][-3:], ["rm", "-f", "test-id"])
 
 
 class Tasks(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
@@ -197,8 +202,7 @@ class Tasks(WorkspaceFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_changed_custom_tool_requires_new_approval(self):
         self.calls = [call("demo", "custom")]
-        with patch.object(config, "CUSTOM_TOOLS_ENABLED", True), \
-                patch.multiple(custom_factory, CUSTOM_TOOLS_DIR=self.home / "tools", CUSTOM_TOOLS_ENABLED=True):
+        with patch.object(config, "CUSTOM_TOOLS_ENABLED", True):
             custom_factory.create_tool("demo", "test", "def run(): return 1")
             result = await agent.run_agent_graph(message="test", perm="auto")
             self.assertTrue(result["need_approval"])

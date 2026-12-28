@@ -200,3 +200,19 @@ test('仅最新会话结果允许重试，客户端不回传工具参数', async
   message.plan.items[0].retryable = false;
   assert.equal(retryRequest(message, session, '/A'), null);
 });
+
+test('插件审批展示版本、文件权限、代码和参数并转义内容', async () => {
+  const { approvalMetaText, approvalPreviewHtml } = await import('../frontend/js/approval.js');
+  const item = { mode: 'custom', tool: 'sample', plugin_version: '1.0.0', entry: 'run', timeout: 4,
+    permissions: { read: ['<target>'], network: false }, content: '{"name":"<input>"}', code: 'def run(): return "<script>"' };
+  assert.match(approvalMetaText(item), /sample · v1.0.0 · 入口 run/);
+  const html = approvalPreviewHtml(item);
+  assert.match(html, /外部网络禁用/);
+  assert.match(html, /&lt;target&gt;/);
+  assert.match(html, /&lt;input&gt;/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<target>|<input>|<script>/);
+  const install = { ...item, mode: 'tool', parameters: { required: ['x'] }, proposal: { overwrite: true } };
+  assert.match(approvalMetaText(install), /升级插件/);
+  assert.match(approvalPreviewHtml(install), /参数定义[\s\S]*required/);
+});

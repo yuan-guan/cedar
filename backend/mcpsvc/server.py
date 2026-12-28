@@ -1,17 +1,24 @@
+import asyncio
 import sys
 import os
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 # 确保 backend 包可被导入（无论以模块方式 import 还是 `python -m` 直接运行）
 # 注意：PROJECT_ROOT 必须是 cedar/（项目根）而不是 backend/，
 # 否则会把 backend/ 加入 sys.path 并让 backend/mcp 被误当作顶层 mcp 包，
-# 从而遮蔽第三方 mcp 库，导致 `from mcp.server.mcpserver import MCPServer` 失败。
+# 从而遮蔽第三方 mcp 库。
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult, TextContent, Tool
+
+from backend.tools.custom_factory import (
+    approved_manifest, create_tool, execute_custom_tool, list_custom_manifests,
+)
+from backend.tools.plugin_spec import PLUGIN_DISPATCH, RESERVED_TOOL_NAMES
 
 from backend.tools.read import read_file
 from backend.tools.write import write_file
@@ -32,6 +39,14 @@ from backend.tools.delete import delete_file
 class WorkspaceServer(MCPServer):
     """内置客户端从协议元数据绑定任务目录，模型无法通过工具参数选择根目录。"""
 
+    async def list_tools(self):
+        tools = await super().list_tools()
+        # 常驻服务跨账号复用。受管客户端在请求上下文中补入本项目插件。
+        if os.getenv("CEDAR_MANAGED_MCP") != "1":
+            tools.extend(Tool(name=m["name"], description=m["description"], input_schema=m["parameters"])
+                         for m in list_custom_manifests())
+        return tools
+
     async def call_tool(self, name, arguments, context=None):
         if os.getenv("CEDAR_MANAGED_MCP") == "1":
             meta = context.request_context.meta or {}
@@ -49,7 +64,10 @@ class WorkspaceServer(MCPServer):
         with workspace_scope() as ws:
             if not workspace_available(ws):
                 raise ValueError("工作目录不可用，请重新选择")
-            return await super().call_tool(name, arguments, context)
+            if name in RESERVED_TOOL_NAMES:
+                return await super().call_tool(name, arguments, context)
+            result = await asyncio.to_thread(execute_custom_tool, name, arguments)
+            return CallToolResult(content=[TextContent(type="text", text=result)], is_error=result.startswith("Error:"))
 
 
 mcp = WorkspaceServer(name="cedar")
@@ -216,85 +234,35 @@ def tool_delete_file(path: str) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# 自造工具（动态工具工厂）：模型缺什么工具可以自己写 Python 函数生成新工具，
-# 保存后当场注册进运行中的 MCP server，客户端热刷新 list_tools 后即可直接调用。
-# ---------------------------------------------------------------------------
-from backend.tools.custom_factory import (  # noqa: E402
-    RESERVED_TOOL_NAMES, approved_manifest,
-    build_typed_wrapper,
-    create_tool as _create_tool_impl,
-    execute_custom_tool as _execute_custom_tool,
-    list_custom_manifests as _list_custom_manifests,
-)
-
-
-def _mount_custom_tool(manifest: dict) -> None:
-    """把一份自定义工具 manifest 动态挂载为运行中 MCP server 的原生工具（支持同名热替换）。"""
-    name = manifest["name"]
-    if not CUSTOM_TOOLS_ENABLED or name in RESERVED_TOOL_NAMES:
-        raise ValueError("禁止加载此自定义工具")
-    invoke = (lambda kw, _n=name: _execute_custom_tool(_n, kw))
-    wrapper_fn, _ = build_typed_wrapper(name, manifest.get("parameters") or {}, invoke)
-    try:
-        mcp.remove_tool(name)
-    except Exception:
-        pass
-    mcp.add_tool(
-        wrapper_fn,
-        name=name,
-        description=manifest.get("description") or f"自定义工具 {name}",
-        structured_output=False,
-    )
-
-
+# 插件定义由当前账号和项目选择，不向全局工具表动态写入代码或参数。
 @mcp.tool(
     name="create_tool",
     description=(
-        "【自造新工具】当现有工具不足以完成用户任务时，用 Python 代码创建一个新的 MCP 工具并立即注册生效。"
-        "参数：name 为英文小写下划线工具名（如 batch_rename）；description 为工具功能说明；"
-        "code 为 Python 代码，必须定义入口函数 def run(...)（与 parameters 的参数名一致），可使用全局辅助 "
-        "safe_path(相对路径) 做工作区内路径越界保护、WORKSPACE 获取工作区 Path；"
-        "parameters 为入参 JSON Schema，形如 {\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"...\"}},\"required\":[\"pattern\"]}；"
-        "overwrite 为 True 时覆盖同名自定义工具（用于修复报错逻辑）；timeout 为单次执行超时秒数（2~60，默认25）。"
-        "创建成功后下一轮即可直接用新工具名发起原生工具调用；工具运行报错时会返回详细错误供你修改。"
-        "禁止覆盖内置工具名。注意：这是创建可执行能力的变更操作，在 Cedar 对话中需单独人工审批。"
+        "注册当前项目的 Python 插件，须人工审批。code 提供 def run(...)，parameters 描述具名参数。"
+        "permissions.read 列出需要复制的工作区相对文件路径，默认空，network 只能为 false。"
+        "从 safe_path(相对路径) 读取临时副本，不能修改宿主文件。timeout 为 2 至 60 秒。"
+        "升级需 overwrite=true，version 为递增的三段版本号，省略时自动增加修订号。"
     ),
 )
 def tool_create_tool(
-    name: str,
-    description: str,
-    code: str,
-    parameters: Optional[dict] = None,
-    overwrite: bool = False,
-    timeout: float = 25.0,
+    name: str, description: str, code: str, parameters: Optional[dict] = None,
+    overwrite: bool = False, timeout: float = 25.0, version: Optional[str] = None,
+    permissions: Optional[dict] = None,
 ) -> Any:
-    manifest = _safe(_create_tool_impl, name, description, code, parameters, overwrite, timeout)
-    if isinstance(manifest, str):  # _safe 捕获异常时返回 Error 文本
-        return manifest
-    try:
-        _mount_custom_tool(manifest)
-    except Exception as e:
-        return f"Error: 工具 '{name}' 代码已保存但动态挂载失败: {e}（请检查参数名是否与函数签名冲突或包含 Python 关键字）"
-    return {
-        "status": "ok",
-        "tool": manifest["name"],
-        "entry": manifest.get("entry"),
-        "parameters": manifest.get("parameters"),
-        "message": (
-            f"新工具 '{name}' 已创建并挂载到 MCP！下一轮可直接以工具名 '{name}' 发起原生调用，"
-            "参数请按 parameters schema 传入。"
-        ),
-    }
+    data = _safe(create_tool, name, description, code, parameters, overwrite, timeout, version, permissions)
+    if isinstance(data, str):
+        return data
+    return {"status": "ok", "tool": name, "version": data["version"], "enabled": data["enabled"],
+            "entry": data["entry"], "parameters": data["parameters"], "permissions": data["permissions"]}
 
 
-# 启动时自动加载历史已创建的自定义工具，保证跨进程重启后依然可用
 if not CUSTOM_TOOLS_ENABLED:
     mcp.remove_tool("create_tool")
-for _m in _list_custom_manifests() if CUSTOM_TOOLS_ENABLED else ():
-    try:
-        _mount_custom_tool(_m)
-    except Exception as _e:
-        print(f"[custom-tools] 挂载 {_m.get('name')} 失败: {_e}", file=sys.stderr)
+elif os.getenv("CEDAR_MANAGED_MCP") == "1":
+    # 受管连接只暴露固定的协议入口。模型只能看到当前项目中已启用的插件。
+    @mcp.tool(name=PLUGIN_DISPATCH, structured_output=False)
+    async def tool_run_plugin(plugin: str, arguments: dict) -> str:
+        return await asyncio.to_thread(execute_custom_tool, plugin, arguments)
 
 
 def run_server() -> None:

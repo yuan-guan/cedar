@@ -3,7 +3,8 @@ import json
 import re
 
 from backend import config
-from backend.tools.custom_factory import BUILTIN_TOOL_NAMES, custom_tool_names
+from backend.tools.custom_factory import custom_tool_names
+from backend.tools.plugin_spec import BUILTIN_TOOL_NAMES
 from .mcp_client import MCP_CLIENT
 
 # 文件/目录内容发生实际改变的工具集合（用于 verify 判断用户文件变更任务是否真做了；create_tool 单独核算）
@@ -17,12 +18,12 @@ def custom_names() -> set:
 
 def known_tool_names() -> set:
     names = {t["function"]["name"] for t in MCP_CLIENT.openai_tools if "function" in t}
-    allowed = BUILTIN_TOOL_NAMES | ({"create_tool"} | custom_names() if config.CUSTOM_TOOLS_ENABLED else set())
-    return names & allowed if names else allowed
+    allowed = BUILTIN_TOOL_NAMES | ({"create_tool"} if config.CUSTOM_TOOLS_ENABLED else set())
+    return ((names & allowed) if names else allowed) | custom_names()
 
 
 def needs_approval_for(name: str) -> bool:
-    """内置写工具与 create_tool，以及所有自定义工具（代码有文件系统能力，不能当只读直通）。"""
+    """内置写操作、插件注册和插件调用均进入审批流程。"""
     return name in MUTATING_TOOLS or (
         config.CUSTOM_TOOLS_ENABLED and name not in BUILTIN_TOOL_NAMES and name in known_tool_names()
     )

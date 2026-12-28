@@ -121,7 +121,7 @@ def _turn_audit(messages: list) -> dict:
                 failed_changes[key] = f"{name} {target}".strip()[:180]
             else:
                 failed_changes.pop(key, None)
-        if re.search(r"(does not exist|No such file|FileNotFoundError|目录不存在|文件不存在|不存在)", content, re.I):
+        if name not in custom_tools and re.search(r"(does not exist|No such file|FileNotFoundError|目录不存在|文件不存在|不存在)", content, re.I):
             target_missing_seen = True
         if "user denied" in content:
             denied = True
@@ -130,7 +130,8 @@ def _turn_audit(messages: list) -> dict:
         if name == "create_tool" and not is_err:
             tool_created_ok += 1
             create_tool_ok += 1
-        elif name in MUTATING_TOOLS or name in custom_tools:
+        # 插件只接触临时副本，不能充当宿主变更或路径不存在的证据。
+        elif name in MUTATING_TOOLS:
             if is_err:
                 mutating_err += 1
             else:

@@ -19,10 +19,11 @@ export function approvalMetaText(it, withSize = true) {
     return `${meta.label} · 原 ${lines} 行${it.replace_all ? ' · 替换全部匹配项' : ''}`;
   }
   if (it.mode === 'mkdir') return meta.label;
-  if (it.mode === 'custom') return it.tool + ' · 以本机用户权限运行，核对代码和参数后再批准';
-  if (it.mode === 'tool') {
-    const n = String(it.content || '').split('\n').filter(Boolean).length;
-    return `${meta.label} · ${n} 行代码`;
+  if (it.mode === 'custom' || it.mode === 'tool') {
+    if (!it.plugin_version) return '插件信息无效，请拒绝并重新发起';
+    const action = it.mode === 'custom' ? '隔离运行' : it.proposal?.overwrite ? '升级插件' : '注册插件';
+    return [action, it.mode === 'custom' ? it.tool : it.path, 'v' + it.plugin_version,
+      '入口 ' + it.entry, it.timeout + ' 秒', it.enabled === false && '保持停用'].filter(Boolean).join(' · ');
   }
   const c = String(it.content || '');
   return `${meta.label} · ${c.length} 字符 · ${c ? c.split('\n').length : 0} 行`;
@@ -32,8 +33,14 @@ export function approvalPreviewHtml(it, maxLen = 900) {
     return `<pre class="mv-pre">+ 新建目录：${esc(it.path || '')}/</pre>`;
   }
   if (it.mode === 'tool' || it.mode === 'custom') {
-    const source = it.code ? `<pre>${esc(it.code)}</pre>` : '';
-    return source + `<pre>${esc(it.content || '')}</pre>`;
+    if (!it.permissions || it.permissions.network !== false) {
+      return '<pre>' + esc(it.invalid || '缺少有效的权限声明') + '</pre>';
+    }
+    const files = it.permissions.read.map((path) => JSON.stringify(path)).join('\n') || '无';
+    const label = it.mode === 'custom' ? '调用参数' : '参数定义';
+    const args = it.mode === 'custom' ? it.content : JSON.stringify(it.parameters, null, 2);
+    return '<pre>外部网络禁用 · 不写回宿主文件\n授权复制的文件\n' + esc(files) + '</pre>' +
+      '<pre>' + label + '\n' + esc(args) + '</pre><pre>Python\n' + esc(it.code || it.content || '') + '</pre>';
   }
   if (it.mode === 'move') {
     return `<pre class="mv-pre">${esc(it.path || '')}\n→  ${esc(it.dst || '')}</pre>`;

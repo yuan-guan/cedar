@@ -60,7 +60,8 @@ SYSTEM_PROMPT = (
 if CUSTOM_TOOLS_ENABLED:
     SYSTEM_PROMPT += (
         " When necessary create_tool can register a Python function def run(...) with a matching "
-        "JSON schema. Use safe_path(rel) for workspace paths. Creation and execution both require "
+        "JSON schema. List specific relative file paths in permissions.read. Only copies of those files "
+        "are available via safe_path(rel). No network or host writes. Creation and execution both require "
         "explicit human approval. Registration does not execute the tool."
     )
 
@@ -73,7 +74,7 @@ async def _call_llm(messages: list) -> dict:
     resp = await client.chat.completions.create(
         model=LLM_MODEL,
         messages=messages,
-        tools=MCP_CLIENT.openai_tools,
+        tools=MCP_CLIENT.tools_for_workspace(),
         tool_choice="auto",
     )
     msg = resp.choices[0].message
@@ -101,7 +102,7 @@ async def _call_llm_stream(llm_messages: list, ctx: dict) -> dict:
     stream = await client.chat.completions.create(
         model=LLM_MODEL,
         messages=llm_messages,
-        tools=MCP_CLIENT.openai_tools,
+        tools=MCP_CLIENT.tools_for_workspace(),
         tool_choice="auto",
         stream=True,
     )

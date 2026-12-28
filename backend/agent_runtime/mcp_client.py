@@ -1,6 +1,5 @@
 """复用本地 MCP 子进程，按请求绑定账号和工作区。"""
 import asyncio
-import logging
 import os
 import sys
 from typing import List, Optional
@@ -10,6 +9,8 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from backend.config import PROJECT_ROOT, account_id, get_active_workspace
 from backend.kb_job import start_rebuild
+from backend.tools.custom_factory import list_custom_manifests
+from backend.tools.plugin_spec import PLUGIN_DISPATCH, RESERVED_TOOL_NAMES
 
 # 单次 MCP 工具调用的超时（秒）。防止子进程卡死（如同步重建大目录）时无限挂起图节点。
 MCP_TOOL_TIMEOUT = float(os.getenv("MCP_TOOL_TIMEOUT", "120"))
@@ -64,7 +65,7 @@ class MCPToolClient:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
                     self.session = session
-                    self.openai_tools = [_to_openai(t) for t in tools]
+                    self.openai_tools = [_to_openai(t) for t in tools if t.name != PLUGIN_DISPATCH]
                     self._connected = True
                     self._ready.set()
                     # 常驻，直到 close() 触发 _shutdown
@@ -88,6 +89,9 @@ class MCPToolClient:
             meta["cedar_write_guard"] = guard
         if version:
             meta["cedar_manifest"] = version
+        if name not in RESERVED_TOOL_NAMES:
+            arguments = {"plugin": name, "arguments": arguments}
+            name = PLUGIN_DISPATCH
         try:
             result = await asyncio.wait_for(
                 self.session.call_tool(name, arguments, meta=meta), timeout=MCP_TOOL_TIMEOUT
@@ -104,15 +108,13 @@ class MCPToolClient:
         text = "\n".join(parts) if parts else "(工具无文本返回)"
         return f"Error: {text}" if result.is_error else text
 
-    async def refresh_tools(self) -> None:
-        """向 MCP server 重新拉取最新工具清单（自造新工具 create_tool 注册后热加载）。"""
-        if not self.session:
-            return
-        try:
-            res = await asyncio.wait_for(self.session.list_tools(), timeout=10.0)
-            self.openai_tools = [_to_openai(t) for t in res.tools]
-        except Exception as e:
-            logging.getLogger(__name__).warning("刷新工具清单失败: %s", e)
+    def tools_for_workspace(self):
+        """内置工具来自常驻 MCP，插件按当前请求的账号和项目读取。"""
+        return self.openai_tools + [
+            {"type": "function", "function": {"name": m["name"], "description": m["description"],
+                                               "parameters": m["parameters"]}}
+            for m in list_custom_manifests()
+        ]
 
     async def close(self) -> None:
         """触发常驻任务优雅退出（stdio_client/ClientSession 在 _run 任务内自然退出）。"""

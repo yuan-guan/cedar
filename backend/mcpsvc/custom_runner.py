@@ -1,74 +1,57 @@
-"""自定义工具隔离子进程运行器（由 MCP server 调用，每次执行一个独立进程）。
-
-stdin 接收已核对版本的工具定义和参数；真正结果以最后一行 stdout JSON {"ok": ...} 输出。
-自定义代码执行期间自身的 print 输出会被捕获到独立缓冲，不污染协议输出。
-"""
-
+"""通过 python -I -S -B -c 在一次性容器内运行，宿主不导入本模块。"""
+import base64
 import contextlib
 import io
 import json
+import os
+import socket
 import sys
-import traceback
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+def check_isolation():
+    root = Path("/sys/fs/cgroup")
+    try:
+        quota, period = map(int, (root / "cpu.max").read_text().split())
+        return (os.getuid() == 65534 and Path.cwd() == Path("/workspace")
+                and os.statvfs("/").f_flag & os.ST_RDONLY
+                and all(name == "lo" for _, name in socket.if_nameindex())
+                and 0 < quota * 2 <= period
+                and int((root / "memory.max").read_text()) <= 128 * 1024 * 1024
+                and int((root / "pids.max").read_text()) <= 16)
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def main():
+    if not check_isolation():
+        print(json.dumps({"ok": False, "error": "无法确认只读根目录、网络或 cgroup v2 资源限制，已阻止执行"}))
+        return
     request = json.load(sys.stdin)
     manifest = request["manifest"]
-    kwargs = request["arguments"]
-    ws = Path.cwd().resolve()
+    ws = Path.cwd()
+    os.environ.clear()
 
-    def safe_path(rel: str | Path = ".") -> Path:
+    def safe_path(rel="."):
         target = (ws / rel).resolve()
         if not target.is_relative_to(ws):
-            raise ValueError("Access denied: path outside workspace")
+            raise ValueError("路径超出临时工作区")
         return target
 
-    namespace = {
-        "__name__": "cedar_custom_tool",
-        "WORKSPACE": ws,
-        "safe_path": safe_path,
-        "PROJECT_ROOT": PROJECT_ROOT,
-    }
-
-    buf_out, buf_err = io.StringIO(), io.StringIO()
+    for rel, raw in request["files"].items():
+        target = safe_path(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(base64.b64decode(raw))
+    namespace = {"__name__": "cedar_plugin", "WORKSPACE": ws, "safe_path": safe_path}
+    logs = io.StringIO()
     try:
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            exec(compile(manifest["code"], f"<custom_tool:{manifest['name']}>", "exec"), namespace)
-        entry = manifest.get("entry") or "run"
-        fn = namespace.get(entry)
-        if not callable(fn):
-            # 兜底找最后定义的可调用函数
-            funcs = [v for k, v in namespace.items() if callable(v) and not k.startswith("_") and k not in ("safe_path",)]
-            fn = funcs[-1] if funcs else None
-        if not callable(fn):
-            raise RuntimeError(f"未找到可调用的入口函数 '{entry}'")
-        import inspect
-        sig = inspect.signature(fn)
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        if has_varkw:
-            call_kwargs = dict(kwargs)
-        else:
-            accepted = set(sig.parameters.keys())
-            extra_keys = [k for k in kwargs.keys() if k not in accepted]
-            if extra_keys:
-                print(f"[runner] 忽略未在函数签名中声明的额外参数: {extra_keys}")
-            call_kwargs = {k: v for k, v in kwargs.items() if k in accepted}
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            result = fn(**call_kwargs)
-        out = {"ok": True, "result": result, "stdout": buf_out.getvalue()[-4000:]}
-    except Exception as e:
-        out = {
-            "ok": False,
-            "error": f"{type(e).__name__}: {e}",
-            "traceback": traceback.format_exc()[-2000:],
-            "stdout": (buf_out.getvalue() + buf_err.getvalue())[-4000:],
-        }
-
-    sys.__stdout__.write(json.dumps(out, ensure_ascii=False, default=str) + "\n")
-    sys.__stdout__.flush()
+        with contextlib.redirect_stdout(logs), contextlib.redirect_stderr(logs):
+            exec(compile(manifest["code"], "<plugin>", "exec"), namespace)
+            value = namespace[manifest["entry"]](**request["arguments"])
+        response = {"ok": True, "result": value, "stdout": logs.getvalue()[-1500:]}
+    except Exception as exc:
+        response = {"ok": False, "error": f"{type(exc).__name__} {exc}"}
+    print(json.dumps(response, ensure_ascii=False, default=str, allow_nan=False))
 
 
 if __name__ == "__main__":

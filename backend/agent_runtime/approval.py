@@ -8,7 +8,7 @@ from langgraph.types import interrupt
 
 from backend import config
 from backend.config import get_active_workspace
-from backend.tools.custom_factory import load_manifest, manifest_version
+from backend.tools.custom_factory import load_manifest, manifest_version, prepare_tool
 from backend.tools.read import read_file as _local_read_file
 from .context import AgentState, TaskConflict, ctx_from_config, emit, emit_note
 from .execution import run_one_tool
@@ -42,10 +42,18 @@ def validate_resume(pending, ws, approval_id, decisions, deny) -> dict:
             continue
         if item["mode"] in ("tool", "custom") and not config.CUSTOM_TOOLS_ENABLED and not deny:
             raise TaskConflict("自定义工具未启用，请拒绝原操作")
+        if item["mode"] == "tool" and not deny:
+            try:
+                _, fingerprint = prepare_tool(**item["proposal"])
+            except (OSError, TypeError, ValueError, KeyError) as exc:
+                raise TaskConflict("插件注册申请无效或已变化，请拒绝并重新发起") from exc
+            if fingerprint != item.get("version"):
+                raise TaskConflict("待安装插件或原版本已改变，请拒绝并重新发起")
+            approved_versions[item["tool_call_id"]] = fingerprint
         if item["mode"] == "custom" and not deny:
             manifest = load_manifest(item["tool"]) or {}
-            if not item.get("code") or item.get("version") != manifest_version(manifest):
-                raise TaskConflict("工具代码已改变，请拒绝并重新发起")
+            if not manifest or not item.get("code") or item.get("version") != manifest_version(manifest):
+                raise TaskConflict("插件代码、版本或权限已改变，请拒绝并重新发起")
             approved_versions[item["tool_call_id"]] = item["version"]
     return approved_versions
 
@@ -61,6 +69,7 @@ def _approval_item(tc: dict) -> dict:
         "mode": "write",
         "content": "",
     }
+    manifest = None
     if name not in APPROVAL_TOOLS:
         item["mode"] = "custom"
         manifest = load_manifest(name) or {}
@@ -72,6 +81,11 @@ def _approval_item(tc: dict) -> dict:
         item["mode"] = "tool"
         item["path"] = args.get("name") or ""
         item["content"] = args.get("code") or ""
+        try:
+            manifest, item["version"] = prepare_tool(**args)
+            item["proposal"] = args
+        except (TypeError, ValueError, OSError) as exc:
+            item["invalid"] = str(exc)
     elif name == "create_directory":
         item["mode"] = "mkdir"
     elif name == "write_file":
@@ -92,6 +106,10 @@ def _approval_item(tc: dict) -> dict:
             item["content"] = _local_read_file(item["path"], 1, 30)[:800]
         except Exception:
             item["content"] = ""
+    if manifest:
+        item.update(plugin_version=manifest["version"], permissions=manifest["permissions"],
+                    parameters=manifest["parameters"], entry=manifest["entry"], timeout=manifest["timeout"],
+                    enabled=manifest["enabled"])
     return item
 
 
@@ -106,21 +124,19 @@ async def _exec_approved_one(tc: dict, ctx: Optional[dict], note_prefix: str, it
         result = await execute_change(tc, item, args)
     else:
         try:
-            if name == "create_tool":
-                result = await MCP_CLIENT.call_tool(name, args)
-            else:
-                version = ctx["approved_versions"][tc["id"]]
-                result = await MCP_CLIENT.call_tool(name, args, version=version)
+            version = ctx["approved_versions"][tc["id"]]
+            result = await MCP_CLIENT.call_tool(name, args, version=version)
         except Exception as e:
             result = f"Error executing {name}: {e}"
         record_tool(item, result)
+        if item["status"] == "failed":
+            item["evidence"] = result[:500]
     ok = item["status"] == "succeeded"
     label = {"succeeded": "成功", "failed": "失败", "pending_verification": "待核验"}[item["status"]]
     st = {"tool": name, "desc": desc, "state": "ok" if ok else "err", "time": time.strftime("%H:%M:%S"), "tcId": tc["id"]}
     if name == "create_tool" and ok:
-        await MCP_CLIENT.refresh_tools()
         created_name = args.get("name") or ""
-        emit_note(ctx, f"新工具 '{created_name}' 已热挂载进工具集，当前可用工具共 {len(MCP_CLIENT.openai_tools)} 个，下一轮可直接调用。")
+        emit_note(ctx, f"已保存当前账号和项目的插件 {created_name}。")
     if ctx is not None:
         ctx["steps"].append(st)
     emit(ctx, {"type": "tool_end", "id": tc["id"], "tool": name, "state": st["state"], "desc": desc})
