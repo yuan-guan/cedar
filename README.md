@@ -1,6 +1,6 @@
 # Cedar
 
-[最新版本](https://github.com/yuan-guan/cedar/releases/latest) · [版本规划](AGENTS.md#版本规划) · [更新日志](CHANGELOG.md) · [开发与发布规范](AGENTS.md)
+[最新正式版](https://github.com/yuan-guan/cedar/releases/latest) · [候选版 v1.0.0-rc.1](https://github.com/yuan-guan/cedar/releases/tag/v1.0.0-rc.1) · [更新日志](CHANGELOG.md) · [升级与回滚](docs/upgrade.md) · [接口兼容性](docs/compatibility.md) · [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [MIT 许可](LICENSE)
 
 **让 AI 在本地项目里找出依据，由你决定哪些修改写入文件。**
 
@@ -25,7 +25,13 @@ Cedar 采用**本地优先**的设计。默认用 Ollama 在本机运行对话�
 
 ## 快速开始
 
-以下命令适用于 macOS 和 Linux，请在 Cedar 项目根目录执行。准备好 Python（本项目使用 Python 3.13 验证）和 [Ollama](https://ollama.com/)。查看版本差异还需要 Git。
+请在 Cedar 项目根目录执行。已有安装请先阅读[升级与回滚指南](docs/upgrade.md)。对话和语义检索需要 [Ollama](https://ollama.com/) 或兼容的模型服务，查看版本差异需要 Git。
+
+| 环境 | v1.0.0 支持范围 |
+| --- | --- |
+| 核心工作台 | macOS 和 Linux（glibc），使用标准 CPython 3.13.x。Linux 请手动输入工作目录。Windows 和其他 Python 版本暂未纳入验证 |
+| Python 依赖 | 使用 [requirements.txt](requirements.txt) 指定的直接依赖版本，间接依赖由 pip 解析。每次升级使用独立虚拟环境 |
+| 可选功能 | 仅插件执行需要 [本地 Docker 隔离环境](#插件运行与迁移)。Node.js 24 和 Bash 用于开发检查，工作台无需 npm 构建 |
 
 ### 1. 准备本地模型
 
@@ -40,9 +46,12 @@ ollama pull bge-m3
 
 ### 2. 安装并启动 Cedar
 
+如果本机的 3.13 解释器叫 `python3`，先用 `python3 --version` 确认版本，再用它替换下方的 `python3.13`。
+
 ```bash
-python3 -m venv .venv
+python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip check
 [ -f .env ] || cp .env.example .env
 .venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 3200
 ```
@@ -57,8 +66,10 @@ python3 -m venv .venv
 
 ```bash
 demo=$(mktemp -d)
+before=$(mktemp -d)
 printf 'PORT=3200\n' > "$demo/server.conf"
 printf '本地访问 http://localhost:3000\n示例服务 http://localhost:4000\n' > "$demo/README.md"
+cp -p "$demo/README.md" "$before/README.md"
 echo "$demo"
 ```
 
@@ -75,6 +86,20 @@ echo "$demo"
  示例服务 http://localhost:4000
 ```
 
+回到创建临时项目的终端，先检查差异。`diff` 应只显示上述一行替换。
+
+```bash
+diff -u "$before/README.md" "$demo/README.md"
+```
+
+确认后再恢复原文，同时保留修改后的副本。`cmp` 无输出并成功退出表示恢复后的文件与备份逐字节一致。精确替换不会自动创建删除备份。
+
+```bash
+mv "$demo/README.md" "$before/updated.md" &&
+  cp -p "$before/README.md" "$demo/README.md" &&
+  cmp "$before/README.md" "$demo/README.md"
+```
+
 ## 如何查找项目里的信息
 
 **知道要找什么**时，可以直接搜索函数名、报错或配置项。全文搜索支持正则表达式和文件类型过滤，返回路径、行号和上下文，无需先建索引。
@@ -83,7 +108,7 @@ echo "$demo"
 
 索引按项目保存，不解析 PDF 或 Word 文档。大量修改文件或切换向量模型后，请重建索引。核对刚改过的内容时，直接读取文件即可。
 
-**从旧版升级**时，原有会话文件和索引保留在原处，不会自动迁移。新版按账号和完整项目路径区分存储位置，使用 `index.npz`，不再读取旧的 pickle 索引。需要语义检索时，请在各项目的「索引」面板重建一次。已选工作目录被移动或删除后，请重新选择目录。
+**从 v0.5.0 升级**时，保留账号、项目绝对路径和向量模型即可复用 `index.npz`。早期的 pickle 索引需重新构建。会话列表依赖浏览器本地存储，升级前请按[数据清单](docs/upgrade.md)备份。
 
 ## 谁能修改文件
 
@@ -155,6 +180,8 @@ echo "$demo"
 
 ## 开发与集成
 
+参阅[版本规划](AGENTS.md#版本规划)、[开发与发布规范](AGENTS.md)和[接口兼容性约定](docs/compatibility.md)。
+
 | 入口 | 实现 |
 | --- | --- |
 | [工作台](frontend/js/app.js) | 展示流式回复、工具轨迹、审批卡、文件预览和 Git 差异 |
@@ -218,13 +245,13 @@ echo "$demo"
 持续集成使用 Python 3.13 和 Node.js 24。在仓库根目录执行以下命令，安装依赖后只需运行最后一行。前端直接提供静态文件，无需安装 npm 包或构建。
 
 ```bash
-python3 -m venv .venv
+python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 bash scripts/check.sh
 ```
 
 默认检查跳过需要 Docker 的集成测试。已准备本地镜像时，运行 `CEDAR_TEST_DOCKER=1 .venv/bin/python -m unittest -v tests.test_plugins`，验证真实对话审批、文件和网络权限、超时及异常退出后的清理。
 
-[GitHub Actions](.github/workflows/ci.yml) 在每个 PR 和推送到 `main` 时执行同一份[检查脚本](scripts/check.sh)，覆盖 Python 编译、离线测试、全部前端模块语法、Node 测试、Shell 语法和 Git 差异检查。测试使用临时工作区和模拟模型，无需配置密钥、启动 Ollama 或打开浏览器。
+[GitHub Actions](.github/workflows/ci.yml) 在每个 PR 和推送到 `main` 时，在 macOS 和 Ubuntu 执行同一份[检查脚本](scripts/check.sh)，覆盖依赖一致性、Python 编译、离线测试、全部前端模块语法、Node 测试、Shell 语法和 Git 差异检查。CI 还指定 v0.5.0 源码进行[跨版本演练](docs/upgrade.md#开发者复现跨版本演练)，并执行 `.venv/bin/python scripts/check_startup.py` 检查真实服务启动。测试使用临时工作区和模拟模型，无需配置密钥、启动 Ollama 或打开浏览器。
 
 单独检查后端可运行 `.venv/bin/python -m unittest discover -v`。[接口对照测试](tests/test_chat.py) 通过本地 MCP 实际写入临时文件，关闭并重新打开 SQLite 检查点，核对两种接口的审批结果和重复提交行为。单独检查前端可运行 `node --test tests/*.test.mjs`。

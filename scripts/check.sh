@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-.venv/bin/python -m compileall -q backend tests
+.venv/bin/python -m pip check
+.venv/bin/python -m compileall -q backend tests scripts
 .venv/bin/python -m unittest discover -v
 for script in frontend/js/*.js; do
   node --check "$script"

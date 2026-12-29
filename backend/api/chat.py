@@ -60,7 +60,11 @@ async def api_chat(req: ChatRequest, request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/api/chat/stream")
+@router.post(
+    "/api/chat/stream",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+)
 async def api_chat_stream(req: ChatRequest, request: Request):
     """SSE 流式对话接口。
 

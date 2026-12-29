@@ -1,12 +1,13 @@
-fastapi
-httpx
-uvicorn
-pydantic
-openai
-python-dotenv
-mcp>=2.3,<3
-numpy
-langgraph
-langgraph-checkpoint-sqlite
-aiosqlite
-langchain-core
+# Cedar 在 CPython 3.13 上验证的直接依赖。升级后重新运行 scripts/check.sh。
+fastapi==0.162.2
+httpx==0.28.1
+uvicorn==0.54.0
+pydantic==2.14.3
+openai==3.48.0
+python-dotenv==1.2.4
+mcp==2.3.0
+numpy==2.5.4
+langgraph==1.2.20
+langgraph-checkpoint-sqlite==3.2.0
+aiosqlite==0.22.1
+langchain-core==1.7.6

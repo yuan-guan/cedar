@@ -1,5 +1,20 @@
 # Cedar 更新日志
 
+## [v1.0.0-rc.1](https://github.com/yuan-guan/cedar/releases/tag/v1.0.0-rc.1) · 2026-12-29
+
+这是 Cedar 1.0 的首个候选版，供安装、升级和集成测试使用。日常使用可继续选择 [v0.5.0](https://github.com/yuan-guan/cedar/releases/tag/v0.5.0)。
+
+### 主要变化
+
+- 明确 macOS、Linux 和 CPython 3.13 的支持范围，固定直接依赖版本。为 macOS 和 Ubuntu 增加启动、接口兼容和跨版本升级检查。
+- 公布 [HTTP、SSE、MCP 和插件兼容性约定](https://github.com/yuan-guan/cedar/blob/v1.0.0-rc.1/docs/compatibility.md)，从 v1.0.0 正式版起生效。修正 OpenAPI 中流式对话的响应类型为 `text/event-stream`，事件格式保持不变。
+- 采用 MIT 许可证，新增贡献指南、[私密安全报告渠道](https://github.com/yuan-guan/cedar/security/advisories/new)、问题模板和 PR 模板。
+
+### 升级与试用
+
+- 从 v0.5.0 升级前请[停机备份](https://github.com/yuan-guan/cedar/blob/v1.0.0-rc.1/docs/upgrade.md)，保留原项目路径、浏览器站点数据和旧环境。在新虚拟环境安装依赖，用数据副本试运行。无需转换数据库或插件清单。
+- 可按 [README 示例](https://github.com/yuan-guan/cedar/blob/v1.0.0-rc.1/README.md#3-试一次只改一行的任务) 验证审批、单行替换和文件恢复。插件默认关闭，隔离执行已在 macOS + Colima 实测，原生 Linux 主机的插件隔离仍待验证。
+
 ## [v0.5.0](https://github.com/yuan-guan/cedar/releases/tag/v0.5.0) · 2026-12-28
 
 ### 插件管理与审批

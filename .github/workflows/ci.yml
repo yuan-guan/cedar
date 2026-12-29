@@ -10,10 +10,16 @@ permissions:
 
 jobs:
   offline:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -25,5 +31,12 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install -r requirements.txt
-      - name: Run offline checks
-        run: bash scripts/check.sh
+      - name: Run offline checks with v0.5.0 data
+        shell: bash
+        run: |
+          export CEDAR_UPGRADE_FROM="$RUNNER_TEMP/cedar-previous"
+          mkdir "$CEDAR_UPGRADE_FROM"
+          git archive refs/tags/v0.5.0 backend frontend | tar -x -C "$CEDAR_UPGRADE_FROM"
+          bash scripts/check.sh
+      - name: Check loopback startup
+        run: .venv/bin/python scripts/check_startup.py
